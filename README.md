@@ -2,13 +2,14 @@
 
 **English** | [简体中文](README.zh-CN.md)
 
-Read `.txt` novels inside DeepSeek Harness: import a file, get chapters split
-automatically, and read it in a full panel next to the conversation — or as five
-quiet lines under the last message, in the conversation's own typography.
+Read `.txt` and `.epub` novels inside DeepSeek Harness: import a file, get
+chapters split automatically, and read it in a full panel next to the
+conversation — or as five quiet lines under the last message, in the
+conversation's own typography.
 
 <img width="900" alt="Novel shelf inside DeepSeek Harness" src="docs/shelf.jpg">
 
-Status: **0.1.8** — upload, shelf, reader, progress restore, rename, delete,
+Status: **0.2.0** — upload (`.txt` and `.epub`), shelf, reader, progress restore, rename, delete,
 reader prefs (font size, line height, page width, inline line count), upload
 progress, long-book
 table-of-contents grouping, empty/error/loading states, **show or open the folder
@@ -28,8 +29,15 @@ Features:
   and returns the centre column to the chat; double-clicking the strip (or its ⤢
   button) brings the full reader back.
 
-- Import `.txt` by button or drag & drop; 20 MB cap, UTF-8/BOM/GB18030/GBK/Big5/UTF-16.
-- Automatic chapter split with a 4000-character block fallback.
+- Import `.txt` or `.epub` by button or drag & drop; 20 MB cap, UTF-8/BOM/GB18030/GBK/Big5/UTF-16.
+- EPUB is unpacked in the client (the browser's own `DecompressionStream`), so
+  the Host keeps one contract: the spine order *is* the chapter order, headings
+  become chapter titles, embedded HTML/CSS/scripts are dropped, DRM-protected
+  books are refused with a clear message, and only `dc:title`/`dc:creator` are
+  read from the package metadata. The stored body is still plain text, so a book
+  imported as EPUB behaves exactly like one imported as TXT.
+- Automatic chapter split with a 4000-character block fallback (TXT only — an EPUB
+  never needs guessing).
 - Shelf cards show chapter/character counts, encoding, reading progress bar and
   "读到第 N 章"; rename in place; delete with confirmation.
 - Storage row above the shelf shows the absolute data folder and opens it; each
@@ -222,7 +230,8 @@ node _test/store.test.mjs        # Host store: index, atomic writes, clamping
 node _test/client-parse.test.mjs # decode/normalize/split (bundled client code)
 node _test/host-api.test.mjs     # routes, envelopes, 401/403 gate, limits
 node _test/perf.test.mjs         # 5 MB GB18030 sample end to end
-node _test/render.test.mjs       # shelf → upload → read → delete → inline strip, headless React
+node _test/render.test.mjs       # shelf → upload → read → delete → inline strip → epub, headless React
+node _test/epub.test.mjs         # epub unzip, spine order, html→text, DRM/empty refusals
 ```
 
 `render.test.mjs` loads the real client bundle with a miniature React (hooks +
@@ -243,16 +252,19 @@ These cannot be automated from here (the sandbox cannot start a browser):
 2. Read past chapter 10 of the 5 MB book, scroll mid-chapter, go back to the shelf
    — the card should read "读到第 N 章" with a filled bar.
 3. Reopen it: same chapter, same scroll offset, same font size/line height/width.
-4. Rename a book on the shelf; the reader header follows the new title.
-5. Open a book, click **Inline mode**: the panel disappears and the chosen number
+4. Import any `.epub` (e.g. from Project Gutenberg): the card shows the book's
+   `dc:title`, the chapter list follows the spine, and a chapter's heading is
+   printed once, never inside the prose.
+5. Rename a book on the shelf; the reader header follows the new title.
+6. Open a book, click **Inline mode**: the panel disappears and the chosen number
    of lines (five by default) appears
    under the last message in the same font/indent, ← → change chapters, ↓ scrolls,
    Esc hides. Hover the strip and click **1–5** to change the height; reload the
    window and it stays. The 书架 icon then only closes the strip; with the strip
    closed it opens the full shelf again.
-6. Toggle the app theme (light/dark): all panel surfaces and text follow the
+7. Toggle the app theme (light/dark): all panel surfaces and text follow the
    `--dsw-alias-*` tokens.
-7. Disable the plugin (`set_plugin target="include:dsh-novels" enabled=false`):
+8. Disable the plugin (`set_plugin target="include:dsh-novels" enabled=false`):
    the 书架 icon disappears and `/dsh-novels/api/v1/ping` returns 404; re-enable
    and refresh to get it back with the same books.
 
@@ -271,6 +283,24 @@ These cannot be automated from here (the sandbox cannot start a browser):
 
 Every release is summarised here; the README is part of the change, not an
 afterthought.
+
+**0.2.0**
+
+- **EPUB import.** The shelf now takes `.epub` next to `.txt` (button, drag &
+  drop, same 20 MB cap). The client unzips the file with the platform's own
+  `DecompressionStream('deflate-raw')`, reads `META-INF/container.xml` to find the
+  package document, and turns every spine item into one chapter — no regex
+  guessing. Chapter titles come from the document's first `h1`–`h6`, else from
+  `toc.ncx`/nav heading text, else `第 N 章`; the heading is removed from the prose
+  so it is painted exactly once. `dc:title` and `dc:creator` fill the book name and
+  author. HTML, CSS and scripts are stripped; only extracted text is stored, so
+  progress, rename, delete, the reader and the inline strip needed no change.
+- DRM-protected EPUBs (an `EncryptedData` entry that covers content rather than
+  fonts only) are refused with "这本书有 DRM 保护" instead of importing garbage.
+- Pages the publisher marks as packaging — `epub:type` of `titlepage`,
+  `imprint`, `copyright-page`, `colophon`, `frontispiece`, `alsoby` — are skipped,
+  so a book opens on chapter one instead of its copyright page. A short real
+  chapter is never dropped: the decision comes from the markup, not the length.
 
 **0.1.8**
 

@@ -43,6 +43,14 @@ window.__ModuleLoader__.load({
     const MIN_READER_HEIGHT = 240
     /** Two identical headings this close together are one chapter printed twice. */
     const DUPLICATE_HEADING_WINDOW = 300
+    /** Accepted book containers. EPUB is unpacked in the client, see `parseEpub`. */
+    const TEXT_EXT = /\.txt$/i
+    const EPUB_EXT = /\.epub$/i
+    /** A chapter heading longer than this is a paragraph, not a title. */
+    const EPUB_HEADING_CHARS = 120
+    /** `epub:type` values that describe packaging, not the story. */
+    const FRONT_MATTER_TYPES =
+      /(^|[\s])(titlepage|halftitlepage|frontispiece|imprint|copyright|copyright-page|colophon|alsoby)([\s]|$)/
     /**
      * The strip is a real scroll window: the whole chapter sits in the DOM and
      * keys move the scroll position by whole lines. Slicing the text at
@@ -229,10 +237,11 @@ window.__ModuleLoader__.load({
     const zh = {
       nav: '书架',
       panelTitle: '书架',
-      upload: '导入 TXT',
+      upload: '导入书籍',
       uploading: '正在导入…',
       empty: '书架还是空的',
-      emptyHint: '把一个 .txt 文件拖到这里，或点上面的「导入 TXT」。支持 UTF-8 / GB18030 / UTF-16，单个文件最大 20 MB。',
+      emptyHint:
+        '把 .txt 或 .epub 文件拖到这里，或点上面的「导入书籍」。TXT 支持 UTF-8 / GB18030 / UTF-16，单个文件最大 20 MB。',
       dropHere: '松开即可导入',
       books: '本',
       chapters: '章',
@@ -258,7 +267,12 @@ window.__ModuleLoader__.load({
       decodeFailed: '无法识别文件编码',
       emptyFile: '文件是空的',
       tooLarge: '文件超过 20 MB，暂不支持',
-      notText: '只支持 .txt 文件',
+      notText: '只支持 .txt 或 .epub 文件',
+      epubDrm: '这本书有 DRM 版权保护，无法导入',
+      epubInvalid: '无法解析这个 EPUB 文件',
+      epubEmpty: '这个 EPUB 里没有可读的正文',
+      epubUnsupported: '当前环境不支持解压 EPUB',
+      epubParsing: '正在解析 EPUB…',
       uploadingPercent: '正在导入… {percent}%',
       encodingLabel: '编码',
       sourceLabel: '来源',
@@ -286,10 +300,11 @@ window.__ModuleLoader__.load({
     const en = {
       nav: 'Novel shelf',
       panelTitle: 'Novel shelf',
-      upload: 'Import TXT',
+      upload: 'Import book',
       uploading: 'Importing…',
       empty: 'The shelf is empty',
-      emptyHint: 'Drop a .txt file here, or use “Import TXT”. UTF-8 / GB18030 / UTF-16 up to 20 MB.',
+      emptyHint:
+        'Drop a .txt or .epub here, or use “Import book”. TXT accepts UTF-8 / GB18030 / UTF-16, up to 20 MB.',
       dropHere: 'Release to import',
       books: 'books',
       chapters: 'chapters',
@@ -315,7 +330,12 @@ window.__ModuleLoader__.load({
       decodeFailed: 'Unrecognized file encoding',
       emptyFile: 'The file is empty',
       tooLarge: 'Files above 20 MB are not supported yet',
-      notText: 'Only .txt files are supported',
+      notText: 'Only .txt and .epub files are supported',
+      epubDrm: 'This book is DRM-protected and cannot be imported',
+      epubInvalid: 'This EPUB could not be parsed',
+      epubEmpty: 'This EPUB has no readable text',
+      epubUnsupported: 'This environment cannot unpack EPUB files',
+      epubParsing: 'Parsing EPUB…',
       uploadingPercent: 'Importing… {percent}%',
       encodingLabel: 'Encoding',
       sourceLabel: 'Source',
@@ -537,6 +557,283 @@ window.__ModuleLoader__.load({
         chapters.push({ title: `第 ${chapters.length + 1} 节`, start })
       }
       return chapters.length ? chapters : [{ title: '全文', start: 0 }]
+    }
+
+    /* ------------------------------------------------------- epub pipeline -- */
+
+    /** Errors carry a code so the UI can translate them without parsing prose. */
+    function epubFailure(code) {
+      const error = new Error(`epub:${code}`)
+      error.code = code
+      return error
+    }
+
+    function xmlAttribute(tag, name) {
+      const match = new RegExp(`\\b${name}\\s*=\\s*("([^"]*)"|'([^']*)')`, 'i').exec(tag ?? '')
+      return match ? (match[2] ?? match[3] ?? '') : ''
+    }
+
+    const NAMED_ENTITIES = {
+      amp: '&',
+      lt: '<',
+      gt: '>',
+      quot: '"',
+      apos: "'",
+      nbsp: ' ',
+      mdash: '—',
+      ndash: '–',
+      hellip: '…',
+      ldquo: '“',
+      rdquo: '”',
+      lsquo: '‘',
+      rsquo: '’',
+      middot: '·',
+      bull: '•',
+    }
+
+    /** XHTML is full of entities; the few named ones that matter are listed. */
+    function decodeEntities(value) {
+      return String(value ?? '').replace(/&(#x?[0-9a-fA-F]+|[a-zA-Z][a-zA-Z0-9]*);/g, (whole, body) => {
+        if (body[0] === '#') {
+          const code =
+            body[1] === 'x' || body[1] === 'X' ? Number.parseInt(body.slice(2), 16) : Number.parseInt(body.slice(1), 10)
+          return Number.isFinite(code) && code > 0 && code <= 0x10ffff ? String.fromCodePoint(code) : whole
+        }
+        const named = NAMED_ENTITIES[body.toLowerCase()]
+        return named ?? whole
+      })
+    }
+
+    const HTML_BLOCKS =
+      /<\/?(p|div|h[1-6]|li|ul|ol|tr|td|th|table|blockquote|section|article|header|footer|figure|figcaption|dd|dt|pre|hr)\b[^>]*>/gi
+
+    /**
+     * An XHTML chapter as plain prose: scripts and styles dropped, block tags
+     * turned into paragraph breaks, entities decoded, runs of blank lines folded.
+     */
+    function htmlToText(value) {
+      let text = String(value ?? '')
+      text = text.replace(/<!--[\s\S]*?-->/g, ' ')
+      text = text.replace(/<(script|style|head)\b[\s\S]*?<\/\1>/gi, ' ')
+      text = text.replace(/<br\s*\/?>/gi, '\n')
+      text = text.replace(HTML_BLOCKS, '\n\n')
+      text = text.replace(/<[^>]+>/g, '')
+      text = decodeEntities(text)
+      text = text.replace(/\u00a0/g, ' ')
+      text = text.replace(/[ \t\u3000]+/g, ' ')
+      text = text.replace(/ *\n */g, '\n')
+      text = text.replace(/\n{3,}/g, '\n\n')
+      return text.trim()
+    }
+
+    function findZipEnd(bytes) {
+      const floor = Math.max(0, bytes.length - 0x10000 - 22)
+      for (let at = bytes.length - 22; at >= floor; at -= 1) {
+        if (bytes[at] === 0x50 && bytes[at + 1] === 0x4b && bytes[at + 2] === 0x05 && bytes[at + 3] === 0x06) return at
+      }
+      return -1
+    }
+
+    /**
+     * Read the zip central directory (EPUB is a zip). Returns a map of path →
+     * `{method, compressedSize, localOffset}`; zip64 archives are not supported,
+     * which is fine for books.
+     */
+    function zipDirectory(input) {
+      const bytes = input instanceof Uint8Array ? input : new Uint8Array(input)
+      const entries = new Map()
+      const end = findZipEnd(bytes)
+      if (end < 0) return entries
+      const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength)
+      const count = view.getUint16(end + 10, true)
+      let at = view.getUint32(end + 16, true)
+      const decoder = new TextDecoder('utf-8')
+      for (let index = 0; index < count && at + 46 <= bytes.length; index += 1) {
+        if (view.getUint32(at, true) !== 0x02014b50) break
+        const method = view.getUint16(at + 10, true)
+        const compressedSize = view.getUint32(at + 20, true)
+        const localOffset = view.getUint32(at + 42, true)
+        const nameLength = view.getUint16(at + 28, true)
+        const extraLength = view.getUint16(at + 30, true)
+        const commentLength = view.getUint16(at + 32, true)
+        const name = decoder.decode(bytes.subarray(at + 46, at + 46 + nameLength)).replace(/^\.\//, '')
+        entries.set(name, { method, compressedSize, localOffset })
+        at += 46 + nameLength + extraLength + commentLength
+      }
+      return entries
+    }
+
+    async function unzipEntry(input, entry) {
+      const bytes = input instanceof Uint8Array ? input : new Uint8Array(input)
+      const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength)
+      const at = entry.localOffset
+      if (view.getUint32(at, true) !== 0x04034b50) throw epubFailure('invalid')
+      const nameLength = view.getUint16(at + 26, true)
+      const extraLength = view.getUint16(at + 28, true)
+      const start = at + 30 + nameLength + extraLength
+      const data = bytes.subarray(start, start + entry.compressedSize)
+      if (entry.method === 0) return data
+      if (entry.method !== 8) throw epubFailure('invalid')
+      if (typeof DecompressionStream !== 'function') throw epubFailure('unsupported')
+      // Method 8 is raw deflate, which the platform inflates without a wrapper.
+      const stream = new DecompressionStream('deflate-raw')
+      const writer = stream.writable.getWriter()
+      const fed = (async () => {
+        await writer.write(data)
+        await writer.close()
+      })()
+      const buffer = await new Response(stream.readable).arrayBuffer()
+      await fed
+      return new Uint8Array(buffer)
+    }
+
+    /** `OEBPS/` + `Text/ch1.xhtml` → `OEBPS/Text/ch1.xhtml`, `../` resolved. */
+    function resolveHref(base, href) {
+      const clean = String(href ?? '').split('#')[0].split('?')[0]
+      if (!clean) return ''
+      let decoded = clean
+      try {
+        decoded = decodeURIComponent(clean)
+      } catch {
+        decoded = clean
+      }
+      const parts = `${base}${decoded.replace(/^\.\//, '')}`.split('/')
+      const out = []
+      for (const part of parts) {
+        if (!part || part === '.') continue
+        if (part === '..') out.pop()
+        else out.push(part)
+      }
+      return out.join('/')
+    }
+
+    async function readZipText(input, entries, path) {
+      const entry = entries.get(path)
+      if (!entry) return ''
+      return decodeBytes(await unzipEntry(input, entry)).text
+    }
+
+    /**
+     * Chapter labels from the NCX or the EPUB 3 nav document, keyed by the
+     * resolved href. Books often ship meaningless `<h1>`s ("Chapter 1" or a
+     * scanned page number) while the TOC carries the real title.
+     */
+    async function readTocTitles(input, entries, base) {
+      const titles = new Map()
+      const paths = [...entries.keys()].filter(
+        (path) => /\.ncx$/i.test(path) || /(^|\/)nav\.x?html?$/i.test(path) || /(^|\/)toc\.x?html?$/i.test(path),
+      )
+      for (const path of paths) {
+        const xml = await readZipText(input, entries, path)
+        if (!xml) continue
+        for (const point of xml.matchAll(/<navPoint\b[\s\S]*?<\/navPoint>/gi)) {
+          const block = point[0]
+          const src = xmlAttribute(/<content\b[^>]*>/i.exec(block)?.[0] ?? '', 'src')
+          const label = decodeEntities(/<text\b[^>]*>([\s\S]*?)<\/text>/i.exec(block)?.[1] ?? '').trim()
+          if (!src || !label) continue
+          titles.set(resolveHref(base, src), label.replace(/\s+/g, ' '))
+        }
+        for (const anchor of xml.matchAll(/<a\b[^>]*>[\s\S]*?<\/a>/gi)) {
+          const block = anchor[0]
+          const href = xmlAttribute(/^<a\b[^>]*>/i.exec(block)?.[0] ?? '', 'href')
+          const label = htmlToText(block.replace(/^<a\b[^>]*>/i, '').replace(/<\/a>$/i, ''))
+          if (!href || !label) continue
+          titles.set(resolveHref(base, href), label.replace(/\s+/g, ' '))
+        }
+      }
+      return titles
+    }
+
+    /**
+     * Unpack an EPUB into `{title, author, language, chapters}`. Chapters come
+     * from the spine, in reading order — no heading regex is involved, so a book
+     * whose chapters are "1", "2", "3" (or have no headings at all) still works.
+     */
+    async function parseEpub(input) {
+      const bytes = input instanceof Uint8Array ? input : new Uint8Array(input)
+      const entries = zipDirectory(bytes)
+      if (!entries.size) throw epubFailure('invalid')
+
+      const container = await readZipText(bytes, entries, 'META-INF/container.xml')
+      const rootTag = /<rootfile\b[^>]*>/i.exec(container)?.[0]
+      const opfPath = rootTag ? xmlAttribute(rootTag, 'full-path').replace(/^\/+/, '') : ''
+      if (!opfPath) throw epubFailure('invalid')
+      const opf = await readZipText(bytes, entries, opfPath)
+      if (!opf) throw epubFailure('invalid')
+
+      // Content encryption means DRM; a font-only encryption.xml is harmless.
+      const encryption = await readZipText(bytes, entries, 'META-INF/encryption.xml')
+      if (/EncryptedData/i.test(encryption)) {
+        const targets = [...encryption.matchAll(/<CipherReference\b[^>]*>/gi)].map((m) => xmlAttribute(m[0], 'URI'))
+        const locksContent =
+          !targets.length || targets.some((uri) => /\.(x?html?|opf)$/i.test(uri) || /\/(text|oebps)\//i.test(uri))
+        if (locksContent) throw epubFailure('drm')
+      }
+
+      const base = opfPath.includes('/') ? opfPath.slice(0, opfPath.lastIndexOf('/') + 1) : ''
+      const meta = (tag) =>
+        decodeEntities(
+          new RegExp(`<dc:${tag}\\b[^>]*>([\\s\\S]*?)</dc:${tag}>`, 'i').exec(opf)?.[1] ?? '',
+        )
+          .replace(/\s+/g, ' ')
+          .trim()
+
+      const manifest = new Map()
+      for (const item of opf.matchAll(/<item\b[^>]*>/gi)) {
+        const id = xmlAttribute(item[0], 'id')
+        const href = xmlAttribute(item[0], 'href')
+        if (!id || !href) continue
+        manifest.set(id, { href: resolveHref(base, href), type: xmlAttribute(item[0], 'media-type') })
+      }
+      const spine = [...opf.matchAll(/<itemref\b[^>]*>/gi)].map((tag) => xmlAttribute(tag[0], 'idref')).filter(Boolean)
+      if (!spine.length) throw epubFailure('invalid')
+
+      const tocTitles = await readTocTitles(bytes, entries, base)
+
+      const chapters = []
+      for (const idref of spine) {
+        const item = manifest.get(idref)
+        if (!item) continue
+        if (!/x?htm/i.test(item.type) && !/\.x?html?$/i.test(item.href)) continue
+        const raw = await readZipText(bytes, entries, item.href)
+        if (!raw) continue
+        // Publishers mark the imprint, title page and colophon so a reader can
+        // tell them from the book itself; keeping them would open every book on
+        // its copyright page. They are only skipped when the markup says so:
+        // guessing from length would swallow real short chapters.
+        const types = [...raw.matchAll(/epub:type="([^"]+)"/g)].map((match) => match[1].toLowerCase())
+        if (types.some((value) => FRONT_MATTER_TYPES.test(value))) continue
+        const heading = /<h[1-6]\b[^>]*>([\s\S]*?)<\/h[1-6]>/i.exec(raw)
+        const fromHeading = heading ? htmlToText(heading[1]).replace(/\s+/g, ' ').trim() : ''
+        // The heading becomes the chapter title, so it must not stay in the
+        // prose: the reader paints the title itself, and a second copy inside
+        // the body would show up as a duplicated first line.
+        const prose = htmlToText(heading && fromHeading ? raw.replace(heading[0], ' ') : raw)
+        if (!prose) continue
+        const basename = item.href.split('/').pop() ?? ''
+        const title = [fromHeading, tocTitles.get(item.href), tocTitles.get(basename)]
+          .find((value) => value && value.length <= EPUB_HEADING_CHARS)
+          ?.trim()
+        chapters.push({ title: title || `第 ${chapters.length + 1} 章`, text: prose })
+      }
+      if (!chapters.length) throw epubFailure('empty')
+      return { title: meta('title'), author: meta('creator'), language: meta('language'), chapters }
+    }
+
+    /**
+     * Flatten parsed EPUB chapters into the same `{text, chapters}` shape a TXT
+     * upload produces, so storing, progress, the shelf and the reader all stay
+     * unchanged. Each heading becomes a chapter start inside the body.
+     */
+    function epubToBook(parsed) {
+      let text = ''
+      const chapters = []
+      for (const chapter of parsed?.chapters ?? []) {
+        const title = String(chapter?.title ?? '').trim() || `第 ${chapters.length + 1} 章`
+        chapters.push({ title, start: text.length })
+        text += `${title}\n\n${chapter.text}\n\n`
+      }
+      return { text, chapters }
     }
 
     function formatCount(value) {
@@ -1547,20 +1844,22 @@ window.__ModuleLoader__.load({
           h('span', { className: 'dnv-title' }, t('panelTitle')),
           h('span', { className: 'dnv-sub' }, `${books.length} ${t('books')}`),
           h('span', { className: 'dnv-grow' }),
-          state.busy === 'upload'
+          state.busy === 'upload' || state.busy === 'parse'
             ? h(
                 'span',
                 { className: 'dnv-status' },
-                state.uploadPercent === null || state.uploadPercent === undefined
-                  ? t('uploading')
-                  : fill(t('uploadingPercent'), { percent: state.uploadPercent }),
+                state.busy === 'parse'
+                  ? t('epubParsing')
+                  : state.uploadPercent === null || state.uploadPercent === undefined
+                    ? t('uploading')
+                    : fill(t('uploadingPercent'), { percent: state.uploadPercent }),
               )
             : h('button', { type: 'button', className: 'dnv-btn', onClick: pick }, t('upload')),
           h('input', {
             key: 'file',
             ref: inputRef,
             type: 'file',
-            accept: '.txt,text/plain',
+            accept: '.txt,.epub,text/plain,application/epub+zip',
             style: { display: 'none' },
             onChange: onPicked,
           }),
@@ -2115,7 +2414,8 @@ window.__ModuleLoader__.load({
       const uploadFile = React.useCallback(
         async (file) => {
           const name = file?.name ?? ''
-          if (!/\.txt$/i.test(name)) {
+          const isEpub = EPUB_EXT.test(name)
+          if (!isEpub && !TEXT_EXT.test(name)) {
             setLibrary((state) => ({ ...state, error: t('notText') }))
             return
           }
@@ -2138,24 +2438,48 @@ window.__ModuleLoader__.load({
               setLibrary((state) => ({ ...state, uploadPercent: percent }))
             }
             if (file.size === 0) throw new Error(t('emptyFile'))
-            const { text, encoding } = decodeBytes(bytes)
-            const normalized = normalizeText(text)
+
+            let bookName = name
+            let encoding
+            let chapters
+            let normalized
+            if (isEpub) {
+              // EPUB is unpacked here rather than on the Host: the container is
+              // a zip, and the platform already inflates deflate-raw. Chapters
+              // then come from the spine, so no heading detection is involved.
+              setLibrary((state) => ({ ...state, busy: 'parse', uploadPercent: null }))
+              const parsed = await parseEpub(bytes)
+              const book = epubToBook(parsed)
+              normalized = normalizeText(book.text)
+              encoding = 'EPUB'
+              chapters = book.chapters
+              const title = (parsed.title || name.replace(EPUB_EXT, '')).trim()
+              bookName = `${title || name.replace(EPUB_EXT, '')}.txt`
+            } else {
+              const decoded = decodeBytes(bytes)
+              normalized = normalizeText(decoded.text)
+              encoding = decoded.encoding
+              chapters = splitChapters(normalized)
+            }
             if (!normalized.trim()) throw new Error(t('emptyFile'))
-            const chapters = splitChapters(normalized)
+
             const result = await fetchJson('books', {
               method: 'POST',
               headers: { 'content-type': 'application/json' },
-              body: JSON.stringify({ name, text: normalized, encoding, chapters }),
+              body: JSON.stringify({ name: bookName, text: normalized, encoding, chapters }),
             })
             if (!result.ok || !result.body?.ok) throw new Error(errorText(result))
-            await loadLibrary(`${name} · ${encoding} · ${chapters.length} ${t('chapters')}`)
+            await loadLibrary(`${bookName} · ${encoding} · ${chapters.length} ${t('chapters')}`)
             setLibrary((state) => ({ ...state, busy: null, uploadPercent: null }))
           } catch (error) {
+            const code = error?.code
+            const known = { drm: 'epubDrm', invalid: 'epubInvalid', empty: 'epubEmpty', unsupported: 'epubUnsupported' }
+            const message = known[code] ? t(known[code]) : error instanceof Error ? error.message : String(error)
             setLibrary((state) => ({
               ...state,
               busy: null,
               uploadPercent: null,
-              error: error instanceof Error ? error.message : String(error),
+              error: message,
             }))
           }
         },
@@ -2323,6 +2647,13 @@ window.__ModuleLoader__.load({
         splitChapters,
         layoutChapters,
         groupChapters,
+        decodeEntities,
+        htmlToText,
+        zipDirectory,
+        unzipEntry,
+        parseEpub,
+        epubToBook,
+        resolveHref,
         fittedReaderHeight,
         typographyFrom,
         pickCurrentBook,
