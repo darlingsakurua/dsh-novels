@@ -256,6 +256,21 @@ window.__ModuleLoader__.load({
       toc: '目录',
       closeToc: '收起目录',
       tocGroup: '共 {count} 章',
+      bookmarks: '书签',
+      bookmarkAdd: '在当前位置加书签',
+      bookmarkNone: '还没有书签',
+      bookmarkHere: '当前位置',
+      bookmarkHint: '点一行跳回去，× 删除',
+      markChapter: '第 {n} 章',
+      chaptersEdit: '编辑章节',
+      chaptersDone: '完成编辑',
+      chapterRename: '改名',
+      chapterSave: '保存',
+      chapterMerge: '并入上一章',
+      chapterSplit: '从这里拆成新章',
+      chapterSplitTitle: '新章节 {n}',
+      chapterEditHint: '改名、并章、拆章只改分章表，不改正文',
+      chaptersFailed: '章节保存失败',
       prev: '上一章',
       next: '下一章',
       fontSize: '字号',
@@ -291,7 +306,7 @@ window.__ModuleLoader__.load({
       revealFailed: '无法打开文件管理器',
       inlineOpen: '展开完整阅读',
       inlineMode: '隐身模式',
-      inlineModeHint: '在对话区底部显示五行，不占满界面',
+      inlineModeHint: '打开这本书时直接进入对话区底部的隐身模式',
       inlineLines: '显示行数',
       inlineLinesHint: '显示 {n} 行',
       inlineEmpty: '书架还是空的',
@@ -319,6 +334,21 @@ window.__ModuleLoader__.load({
       toc: 'Contents',
       closeToc: 'Hide contents',
       tocGroup: '{count} chapters',
+      bookmarks: 'Bookmarks',
+      bookmarkAdd: 'Bookmark this spot',
+      bookmarkNone: 'No bookmarks yet',
+      bookmarkHere: 'Current spot',
+      bookmarkHint: 'Click a row to jump back, × to remove',
+      markChapter: 'Chapter {n}',
+      chaptersEdit: 'Edit chapters',
+      chaptersDone: 'Done editing',
+      chapterRename: 'Rename',
+      chapterSave: 'Save',
+      chapterMerge: 'Merge into previous',
+      chapterSplit: 'Split here as a new chapter',
+      chapterSplitTitle: 'New chapter {n}',
+      chapterEditHint: 'Titles, merges and splits change only the chapter table, never the text',
+      chaptersFailed: 'Could not save the chapter table',
       prev: 'Previous',
       next: 'Next',
       fontSize: 'Size',
@@ -354,7 +384,7 @@ window.__ModuleLoader__.load({
       revealFailed: 'Could not open the file manager',
       inlineOpen: 'Open the full reader',
       inlineMode: 'Inline mode',
-      inlineModeHint: 'Show five lines at the bottom of the conversation',
+      inlineModeHint: 'Open this book straight into the inline strip',
       inlineLines: 'Visible lines',
       inlineLinesHint: 'Show {n} line(s)',
       inlineEmpty: 'The shelf is empty',
@@ -1008,6 +1038,41 @@ window.__ModuleLoader__.load({
     /** Assigned in `apply`; the toggle panel hands the centre back to the chat. */
     let navigateToPanel = () => {}
 
+    /**
+     * Document-level reading keys. They are captured before the composer sees
+     * them and never move focus, so they work anywhere in the window.
+     *
+     * `Ctrl+Shift+B` toggles the strip at any time. The four arrows only drive
+     * the strip while it is reading (and never while the caret sits in a text
+     * field, where they must keep moving the caret): ↑/↓ move one line, ←/→
+     * change chapter, exactly like the strip does once it has focus.
+     *
+     * `hotkeys.command` is filled in by the strip while it is on screen.
+     */
+    const hotkeys = { command: null }
+
+    function hotkeyCommand(event) {
+      if (!event || event.defaultPrevented || event.isComposing === true) return null
+      const code = typeof event.code === 'string' ? event.code : ''
+      const key = typeof event.key === 'string' ? event.key.toLowerCase() : ''
+      if (event.ctrlKey === true && event.shiftKey === true && event.altKey !== true && event.metaKey !== true) {
+        return code === 'KeyB' || key === 'b' ? 'toggle' : null
+      }
+      if (event.ctrlKey === true || event.shiftKey === true || event.altKey === true || event.metaKey === true) return null
+      if (code === 'ArrowUp' || key === 'arrowup') return 'lineUp'
+      if (code === 'ArrowDown' || key === 'arrowdown') return 'lineDown'
+      if (code === 'ArrowLeft' || key === 'arrowleft') return 'chapterPrev'
+      if (code === 'ArrowRight' || key === 'arrowright') return 'chapterNext'
+      return null
+    }
+
+    /** Text fields keep their arrows: moving the caret is not scrolling. */
+    function isTypingTarget(target) {
+      if (!target) return false
+      const tag = typeof target.tagName === 'string' ? target.tagName.toUpperCase() : ''
+      return tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || target.isContentEditable === true
+    }
+
     /** Text fetched for the strip is kept for the page's lifetime. */
     const bookCache = new Map()
 
@@ -1257,15 +1322,35 @@ window.__ModuleLoader__.load({
         persist(next, 0, true)
       }
 
+      /* Document-level keys drive the same gestures: ↑/↓ one line, ←/→ one
+         chapter. Registered after every render so the handler closes over the
+         current chapter. */
+      React.useEffect(() => {
+        const handler = (command) => {
+          const node = tall.current
+          if (!node || !bodyText) return
+          if (command === 'lineUp') moveLines(-1)
+          else if (command === 'lineDown') moveLines(1)
+          else if (command === 'chapterPrev') jump(-1)
+          else if (command === 'chapterNext') jump(1)
+        }
+        hotkeys.command = handler
+        return () => {
+          if (hotkeys.command === handler) hotkeys.command = null
+        }
+      })
+
       const onKeyDown = (event) => {
         const name = event.key
         const node = tall.current
+        /* Arrows move one line, matching what the document-level handler does
+           from anywhere in the window; the paging keys still jump a window. */
         if (name === 'ArrowDown' || name === 'j' || name === 'PageDown' || name === ' ') {
           event.preventDefault()
-          moveLines(Math.max(1, pageLines(node)))
+          moveLines(name === 'ArrowDown' ? 1 : Math.max(1, pageLines(node)))
         } else if (name === 'ArrowUp' || name === 'k' || name === 'PageUp') {
           event.preventDefault()
-          moveLines(-Math.max(1, pageLines(node)))
+          moveLines(name === 'ArrowUp' ? -1 : -Math.max(1, pageLines(node)))
         } else if (name === 'ArrowRight') {
           event.preventDefault()
           jump(1)
@@ -1636,6 +1721,25 @@ window.__ModuleLoader__.load({
 .dnv-tocGroupHead:hover{background:var(--dsw-alias-interactive-bg-hover);color:var(--dsw-alias-label-primary)}
 .dnv-tocGroupHead[data-active="true"]{color:var(--dsw-alias-label-secondary)}
 .dnv-tocSection .dnv-tocItem{padding-left:18px}
+.dnv-marks{border-bottom:1px solid var(--dsw-alias-border-l1);max-height:38%;overflow:auto;padding:6px 12px 8px;background:var(--dsw-alias-bg-layer-1)}
+.dnv-markHead{display:flex;align-items:center;gap:8px;padding:2px 4px 6px}
+.dnv-markHint{flex:1;min-width:0;font-size:11px;color:var(--dsw-alias-label-tertiary);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.dnv-markEmpty{font-size:12px;color:var(--dsw-alias-label-tertiary);padding:6px 8px}
+.dnv-markRow{display:flex;align-items:center;gap:2px}
+.dnv-markItem{appearance:none;display:flex;align-items:baseline;gap:8px;flex:1;min-width:0;text-align:left;border:0;background:none;color:var(--dsw-alias-label-secondary);font:inherit;font-size:12.5px;line-height:1.5;padding:4px 8px;border-radius:6px;cursor:pointer}
+.dnv-markItem:hover{background:var(--dsw-alias-interactive-bg-hover);color:var(--dsw-alias-label-primary)}
+.dnv-markChapter{flex:none;font-size:11px;color:var(--dsw-alias-label-tertiary)}
+.dnv-markText{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.dnv-tocHead{display:flex;align-items:center;gap:6px;padding:2px 4px 6px}
+.dnv-tocHint{flex:1;min-width:0;font-size:11px;color:var(--dsw-alias-label-tertiary);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.dnv-tocRow{display:flex;align-items:center;gap:2px}
+.dnv-tocRow .dnv-tocItem{flex:1;min-width:0}
+.dnv-tocTools{display:flex;flex:none;gap:1px}
+.dnv-tocEdit{flex:1;min-width:0;font-size:12.5px;padding:3px 6px}
+.dnv-iconBtn{appearance:none;border:0;background:none;color:var(--dsw-alias-label-tertiary);font:inherit;font-size:12px;line-height:1;padding:3px 5px;border-radius:4px;cursor:pointer}
+.dnv-iconBtn:hover{color:var(--dsw-alias-label-primary);background:var(--dsw-alias-interactive-bg-hover)}
+.dnv-markBtn[aria-pressed="true"]{color:var(--dsw-alias-label-primary);background:var(--dsw-alias-interactive-bg-hover)}
+        .dnv-inlineToggle[aria-pressed="true"]{color:var(--dsw-alias-label-primary);border-color:var(--dsw-alias-border-l2);background:var(--dsw-alias-interactive-bg-hover)}
 .dnv-iconHit{display:inline-flex;align-items:center;justify-content:center;cursor:pointer}
 .dnv-inlineWrap{position:relative;width:100%}
 .dnv-inline{position:relative;font:inherit;line-height:1.7;color:var(--dsw-alias-label-primary);cursor:text;outline:none;user-select:text;overflow-y:auto;overflow-x:hidden;scrollbar-width:none;overscroll-behavior:contain}
@@ -1801,7 +1905,7 @@ window.__ModuleLoader__.load({
       )
     }
 
-    function Shelf({ t, state, onUpload, onOpen, onDelete, onRename, onReveal, onRevealDir, onRefresh, busyBookId }) {
+    function Shelf({ t, state, onUpload, onOpen, onDelete, onRename, onReveal, onRevealDir, onRefresh, onInlineMode, busyBookId }) {
       const [dragDepth, setDragDepth] = React.useState(0)
       const inputRef = React.useRef(null)
 
@@ -1834,6 +1938,7 @@ window.__ModuleLoader__.load({
 
       const books = state.books ?? []
       const dropping = dragDepth > 0
+      const inlineMode = state.prefs?.inlineMode === true
 
       return h(
         'div',
@@ -1844,6 +1949,17 @@ window.__ModuleLoader__.load({
           h('span', { className: 'dnv-title' }, t('panelTitle')),
           h('span', { className: 'dnv-sub' }, `${books.length} ${t('books')}`),
           h('span', { className: 'dnv-grow' }),
+          h(
+            'button',
+            {
+              type: 'button',
+              className: 'dnv-btn dnv-btn-ghost dnv-inlineToggle',
+              title: t('inlineModeHint'),
+              'aria-pressed': inlineMode ? 'true' : 'false',
+              onClick: () => onInlineMode(!inlineMode),
+            },
+            `${inlineMode ? '◉' : '○'} ${t('inlineMode')}`,
+          ),
           state.busy === 'upload' || state.busy === 'parse'
             ? h(
                 'span',
@@ -1925,7 +2041,22 @@ window.__ModuleLoader__.load({
 
     /* -------------------------------------------------------------- reader -- */
 
-    function Reader({ t, book, chapters, text, loading, error, prefs, onBack, onRetry, onProgress, onPrefsChange }) {
+    function Reader({
+      t,
+      book,
+      chapters,
+      text,
+      loading,
+      error,
+      prefs,
+      onBack,
+      onRetry,
+      onProgress,
+      onPrefsChange,
+      onAddBookmark,
+      onDeleteBookmark,
+      onChaptersChange,
+    }) {
       // Do not clamp against `chapters` here: the panel mounts the reader before
       // its fetches resolve, so the table is still empty on the first render.
       const initial = Math.max(0, book?.progress?.chapterIndex ?? 0)
@@ -1936,6 +2067,11 @@ window.__ModuleLoader__.load({
       const [measure, setMeasure] = React.useState(Math.min(MAX_MEASURE, Math.max(MIN_MEASURE, prefs?.measure ?? 720)))
       /** Fraction of the whole book read so far, for the strip under the footer. */
       const [readPercent, setReadPercent] = React.useState(0)
+      const [marksOpen, setMarksOpen] = React.useState(false)
+      const [editToc, setEditToc] = React.useState(false)
+      /** `{index, title}` while one chapter title is being typed. */
+      const [editing, setEditing] = React.useState(null)
+      const marks = Array.isArray(book?.bookmarks) ? book.bookmarks : []
       const bodyRef = React.useRef(null)
       const rootRef = React.useRef(null)
       const restoredRef = React.useRef(false)
@@ -2049,6 +2185,115 @@ window.__ModuleLoader__.load({
         const end = index + 1 < total ? Math.max(start, laid[index + 1].start) : text.length
         return text.slice(start, end).replace(/\s+$/, '')
       }, [text, laid, index, total, current.bodyStart, current.start])
+
+      /* ---------------------------------------------------- marks and edits -- */
+
+      const currentOffset = () => {
+        const [start, end] = rangeOf(index)
+        return Math.round(start + currentFraction() * (end - start))
+      }
+
+      const addMark = () => {
+        if (typeof onAddBookmark !== 'function') return
+        const fraction = currentFraction()
+        const [start, end] = rangeOf(index)
+        const offsetChars = Math.round(start + fraction * (end - start))
+        // The snippet comes from the page on screen, so the list can be read
+        // without reopening the chapter.
+        const at = Math.floor(fraction * chapterText.length)
+        const excerpt = chapterText.slice(at, at + 40).replace(/\s+/g, ' ').trim()
+        const percent = total ? Math.min(1, (index + fraction) / total) : 0
+        onAddBookmark({ chapterIndex: index, offsetChars, percent, excerpt })
+        setMarksOpen(true)
+        setTocOpen(false)
+      }
+
+      const gotoMark = (mark) => {
+        if (!total) return
+        const chapter = Math.min(Math.max(mark.chapterIndex ?? 0, 0), total - 1)
+        const [start, end] = rangeOf(chapter)
+        const offset = Math.min(Math.max(mark.offsetChars ?? start, start), end)
+        const fraction = Math.min(1, Math.max(0, (offset - start) / Math.max(1, end - start)))
+        pendingRestore.current = { chapter, fraction }
+        latest.current = { index: chapter, fraction }
+        setIndex(chapter)
+        setMarksOpen(false)
+      }
+
+      const applyChapters = (next) => {
+        if (typeof onChaptersChange === 'function') onChaptersChange(next)
+      }
+
+      const renameChapter = (i, title) => {
+        const trimmed = String(title ?? '').trim()
+        setEditing(null)
+        if (!trimmed || trimmed === chapters[i]?.title) return
+        applyChapters(chapters.map((chapter, k) => (k === i ? { ...chapter, title: trimmed } : chapter)))
+      }
+
+      const mergeChapter = (i) => {
+        if (i <= 0) return
+        setEditing(null)
+        applyChapters(chapters.filter((_, k) => k !== i))
+      }
+
+      const splitHere = () => {
+        const offset = currentOffset()
+        const start = chapters[index]?.start ?? 0
+        // Splitting at the very start of a chapter would only add an empty one.
+        if (offset <= start + 1) return
+        applyChapters([
+          ...chapters.slice(0, index + 1),
+          { title: fill(t('chapterSplitTitle'), { n: index + 2 }), start: offset },
+          ...chapters.slice(index + 1),
+        ])
+      }
+
+      const tocRow = (i, title) =>
+        h(
+          'div',
+          { key: `${i}-${title}`, className: 'dnv-tocRow' },
+          editing && editing.index === i
+            ? h('input', {
+                className: 'dnv-input dnv-tocEdit',
+                value: editing.title,
+                autoFocus: true,
+                onChange: (event) => setEditing({ index: i, title: event.target.value }),
+                onKeyDown: (event) => {
+                  if (event.key === 'Enter') {
+                    event.preventDefault()
+                    renameChapter(i, editing.title)
+                  }
+                  if (event.key === 'Escape') {
+                    event.preventDefault()
+                    setEditing(null)
+                  }
+                },
+              })
+            : h(
+                'button',
+                {
+                  type: 'button',
+                  className: 'dnv-tocItem',
+                  'data-active': i === index ? 'true' : 'false',
+                  onClick: () => {
+                    setIndex(i)
+                    setTocOpen(false)
+                  },
+                },
+                title,
+              ),
+          editToc
+            ? h(
+                'span',
+                { className: 'dnv-tocTools' },
+                h('button', { type: 'button', className: 'dnv-iconBtn', title: t('chapterRename'), onClick: () => setEditing({ index: i, title }) }, '✎'),
+                i > 0
+                  ? h('button', { type: 'button', className: 'dnv-iconBtn', title: t('chapterMerge'), onClick: () => mergeChapter(i) }, '⤒')
+                  : null,
+              )
+            : null,
+        )
 
       // The restore above only picks the chapter; the scroll offset can be set
       // once that chapter's body is actually in the DOM (a remount scrolls to
@@ -2249,78 +2494,106 @@ window.__ModuleLoader__.load({
             'button',
             {
               type: 'button',
-              className: 'dnv-btn dnv-inlineBtn',
-              title: t('inlineModeHint'),
+              className: 'dnv-btn dnv-markBtn',
+              title: t('bookmarks'),
+              'aria-pressed': marksOpen ? 'true' : 'false',
               onClick: () => {
-                if (book?.id) inlineStrip.read(book.id)
-                navigateToPanel(null)
+                setMarksOpen((open) => !open)
+                setTocOpen(false)
               },
             },
-            t('inlineMode'),
+            marks.length ? `⚑ ${marks.length}` : '⚑',
           ),
           h('button', { type: 'button', className: 'dnv-btn', onClick: () => setTocOpen((open) => !open) }, tocOpen ? t('closeToc') : t('toc')),
         ),
-        tocOpen
-          ? tocGroups === null
-            ? h(
-                'nav',
-                { className: 'dnv-toc' },
-                chapters.map((chapter, i) =>
-                  h(
-                    'button',
-                    {
-                      key: `${i}-${chapter.start}`,
-                      type: 'button',
-                      className: 'dnv-tocItem',
-                      'data-active': i === index ? 'true' : 'false',
-                      onClick: () => {
-                        setIndex(i)
-                        setTocOpen(false)
-                      },
-                    },
-                    chapter.title,
-                  ),
-                ),
-              )
-            : h(
-                'nav',
-                { className: 'dnv-toc dnv-tocGrouped' },
-                tocGroups.map((group) =>
-                  h(
-                    'div',
-                    { className: 'dnv-tocSection', key: group.label },
+        marksOpen
+          ? h(
+              'nav',
+              { className: 'dnv-marks' },
+              h(
+                'div',
+                { className: 'dnv-markHead' },
+                h('span', { className: 'dnv-markHint' }, t('bookmarkHint')),
+                h('button', { type: 'button', className: 'dnv-btn dnv-markAdd', onClick: addMark }, t('bookmarkAdd')),
+              ),
+              marks.length === 0
+                ? h('div', { className: 'dnv-markEmpty' }, t('bookmarkNone'))
+                : marks.map((mark) =>
                     h(
-                      'button',
-                      {
-                        type: 'button',
-                        className: 'dnv-tocGroupHead',
-                        'data-active': group.label === activeGroupLabel ? 'true' : 'false',
-                        'data-group': group.label,
-                        onClick: () => setOpenGroup((open) => (open === group.label ? '' : group.label)),
-                      },
-                      `${group.label} · ${fill(t('tocGroup'), { count: group.items.length })}`,
+                      'div',
+                      { key: mark.id, className: 'dnv-markRow' },
+                      h(
+                        'button',
+                        {
+                          type: 'button',
+                          className: 'dnv-markItem',
+                          title: mark.excerpt || t('bookmarkHere'),
+                          onClick: () => gotoMark(mark),
+                        },
+                        h('span', { className: 'dnv-markChapter' }, fill(t('markChapter'), { n: (mark.chapterIndex ?? 0) + 1 })),
+                        h('span', { className: 'dnv-markText' }, mark.excerpt || t('bookmarkHere')),
+                      ),
+                      h(
+                        'button',
+                        {
+                          type: 'button',
+                          className: 'dnv-iconBtn',
+                          title: t('remove'),
+                          onClick: () => {
+                            if (typeof onDeleteBookmark === 'function') onDeleteBookmark(mark.id)
+                          },
+                        },
+                        '×',
+                      ),
                     ),
-                    group.label === shownGroup
-                      ? group.items.map((item) =>
-                          h(
-                            'button',
-                            {
-                              key: `${item.index}`,
-                              type: 'button',
-                              className: 'dnv-tocItem',
-                              'data-active': item.index === index ? 'true' : 'false',
-                              onClick: () => {
-                                setIndex(item.index)
-                                setTocOpen(false)
-                              },
-                            },
-                            item.title,
-                          ),
-                        )
-                      : null,
                   ),
+            )
+          : null,
+        tocOpen
+          ? h(
+              'nav',
+              { className: tocGroups === null ? 'dnv-toc' : 'dnv-toc dnv-tocGrouped' },
+              h(
+                'div',
+                { className: 'dnv-tocHead' },
+                h('span', { className: 'dnv-tocHint' }, editToc ? t('chapterEditHint') : ''),
+                editToc
+                  ? h('button', { type: 'button', className: 'dnv-btn dnv-chapterSplit', onClick: splitHere, title: t('chapterSplit') }, t('chapterSplit'))
+                  : null,
+                h(
+                  'button',
+                  {
+                    type: 'button',
+                    className: 'dnv-btn dnv-chaptersEdit',
+                    onClick: () => {
+                      setEditToc((open) => !open)
+                      setEditing(null)
+                    },
+                  },
+                  editToc ? t('chaptersDone') : t('chaptersEdit'),
                 ),
-              )
+              ),
+              tocGroups === null
+                ? chapters.map((chapter, i) => tocRow(i, chapter.title))
+                : tocGroups.map((group) =>
+                    h(
+                      'div',
+                      { className: 'dnv-tocSection', key: group.label },
+                      h(
+                        'button',
+                        {
+                          type: 'button',
+                          className: 'dnv-tocGroupHead',
+                          'data-active': group.label === activeGroupLabel ? 'true' : 'false',
+                          'data-group': group.label,
+                          onClick: () => setOpenGroup((open) => (open === group.label ? '' : group.label)),
+                        },
+                        `${group.label} · ${fill(t('tocGroup'), { count: group.items.length })}`,
+                      ),
+                      group.label === shownGroup ? group.items.map((item) => tocRow(item.index, item.title)) : null,
+                    ),
+                  ),
+            )
           : null,
         h(
           'div',
@@ -2390,6 +2663,13 @@ window.__ModuleLoader__.load({
       }, [loadLibrary])
 
       const openBook = React.useCallback(async (book) => {
+        // The shelf's stealth switch decides where a book opens: the inline strip
+        // takes the centre column back to the conversation, the reader keeps it.
+        if (library.prefs?.inlineMode === true) {
+          inlineStrip.read(book.id)
+          navigateToPanel(null)
+          return
+        }
         setView({ name: 'reader', book })
         setReader({ loading: true, text: null, chapters: [], error: null })
         try {
@@ -2409,7 +2689,7 @@ window.__ModuleLoader__.load({
         } catch (error) {
           setReader({ loading: false, text: null, chapters: [], error: error instanceof Error ? error.message : String(error) })
         }
-      }, [])
+      }, [library.prefs?.inlineMode])
 
       const uploadFile = React.useCallback(
         async (file) => {
@@ -2590,7 +2870,8 @@ window.__ModuleLoader__.load({
         }
       }, [t])
 
-      const changePrefs = React.useCallback(async (patch) => {        setLibrary((state) => ({ ...state, prefs: { ...(state.prefs ?? {}), ...patch } }))
+      const changePrefs = React.useCallback(async (patch) => {
+        setLibrary((state) => ({ ...state, prefs: { ...(state.prefs ?? {}), ...patch } }))
         try {
           const result = await fetchJson('prefs', {
             method: 'PATCH',
@@ -2603,6 +2884,88 @@ window.__ModuleLoader__.load({
         }
       }, [])
 
+      /**
+       * Bookmarks and chapter corrections both answer with the fresh book, so
+       * the reader updates in place instead of refetching the whole shelf.
+       */
+      const applyBook = (saved) => {
+        if (!saved?.id) return
+        setLibrary((state) => ({
+          ...state,
+          books: state.books.map((item) => (item.id === saved.id ? { ...item, ...saved } : item)),
+        }))
+        setView((state) =>
+          state.name === 'reader' && state.book?.id === saved.id ? { ...state, book: saved } : state,
+        )
+      }
+
+      const addBookmark = React.useCallback(
+        async (bookId, mark) => {
+          try {
+            const result = await fetchJson(`books/${bookId}/bookmarks`, {
+              method: 'POST',
+              headers: { 'content-type': 'application/json' },
+              body: JSON.stringify(mark),
+            })
+            if (!result.ok || !result.body?.ok) throw new Error(errorText(result))
+            const saved = result.body.bookmark
+            const withMark = (list) => [...(list ?? []).filter((bm) => bm.id !== saved.id), saved]
+            setView((state) =>
+              state.name === 'reader' && state.book?.id === bookId
+                ? { ...state, book: { ...state.book, bookmarks: withMark(state.book.bookmarks) } }
+                : state,
+            )
+            setLibrary((state) => ({
+              ...state,
+              books: state.books.map((item) => (item.id === bookId ? { ...item, bookmarks: withMark(item.bookmarks) } : item)),
+            }))
+          } catch (error) {
+            setLibrary((state) => ({ ...state, error: error instanceof Error ? error.message : String(error) }))
+          }
+        },
+        [],
+      )
+
+      const removeBookmark = React.useCallback(async (bookId, bookmarkId) => {
+        try {
+          const result = await fetchJson(`books/${bookId}/bookmarks/${bookmarkId}`, { method: 'DELETE' })
+          if (!result.ok || !result.body?.ok) throw new Error(errorText(result))
+          const without = (list) => (list ?? []).filter((bm) => bm.id !== bookmarkId)
+          setView((state) =>
+            state.name === 'reader' && state.book?.id === bookId
+              ? { ...state, book: { ...state.book, bookmarks: without(state.book.bookmarks) } }
+              : state,
+          )
+          setLibrary((state) => ({
+            ...state,
+            books: state.books.map((item) => (item.id === bookId ? { ...item, bookmarks: without(item.bookmarks) } : item)),
+          }))
+        } catch (error) {
+          setLibrary((state) => ({ ...state, error: error instanceof Error ? error.message : String(error) }))
+        }
+      }, [])
+
+      const saveChapters = React.useCallback(
+        async (bookId, chapters) => {
+          try {
+            const result = await fetchJson(`books/${bookId}/chapters`, {
+              method: 'PUT',
+              headers: { 'content-type': 'application/json' },
+              body: JSON.stringify({ chapters }),
+            })
+            if (!result.ok || !result.body?.ok) throw new Error(errorText(result))
+            setReader((state) => ({ ...state, chapters: result.body.chapters ?? chapters }))
+            applyBook(result.body.book)
+          } catch (error) {
+            setLibrary((state) => ({
+              ...state,
+              error: `${t('chaptersFailed')}: ${error instanceof Error ? error.message : String(error)}`,
+            }))
+          }
+        },
+        [t],
+      )
+
       if (view.name === 'reader') {
         return h(Reader, {
           t,
@@ -2614,6 +2977,9 @@ window.__ModuleLoader__.load({
           prefs: library.prefs,
           onProgress: (progress) => saveProgress(view.book.id, progress),
           onPrefsChange: changePrefs,
+          onAddBookmark: (mark) => addBookmark(view.book.id, mark),
+          onDeleteBookmark: (id) => removeBookmark(view.book.id, id),
+          onChaptersChange: (next) => saveChapters(view.book.id, next),
           onBack: () => {
             setView({ name: 'shelf' })
             setReader({ loading: false, text: null, chapters: [], error: null })
@@ -2633,6 +2999,7 @@ window.__ModuleLoader__.load({
         onReveal: revealBook,
         onRevealDir: revealStorage,
         onRefresh: () => loadLibrary(),
+        onInlineMode: (next) => changePrefs({ inlineMode: next }),
         busyBookId,
       })
     }
@@ -2658,6 +3025,8 @@ window.__ModuleLoader__.load({
         typographyFrom,
         pickCurrentBook,
         inlineStrip,
+        hotkeyCommand,
+        isTypingTarget,
         inlineStripHeight,
         lineTops,
         snapTop,
@@ -2760,6 +3129,34 @@ window.__ModuleLoader__.load({
             (slotProps) => h(InlineDock, { t: makeT(slotProps?.t) }),
           ),
         )
+
+        // Ctrl+Shift+B shows or hides the strip anywhere in the window. The
+        // arrows drive the strip only while it is reading, and never while the
+        // caret sits in a text field — there they must move the caret. Captured
+        // on the document, and they only `preventDefault`: focus never moves.
+        ctx.effect(() => {
+          if (typeof document === 'undefined' || typeof document.addEventListener !== 'function') return () => {}
+          const onKeyDown = (event) => {
+            const command = hotkeyCommand(event)
+            if (command === null) return
+            if (command === 'toggle') {
+              event.preventDefault()
+              event.stopPropagation()
+              if (inlineStrip.isVisible()) inlineStrip.hide()
+              else if (inlineStrip.selectedId()) inlineStrip.read(inlineStrip.selectedId())
+              else inlineStrip.showPicker()
+              return
+            }
+            if (inlineStrip.mode() !== 'reading') return
+            if (isTypingTarget(event.target)) return
+            if (typeof hotkeys.command !== 'function') return
+            event.preventDefault()
+            event.stopPropagation()
+            hotkeys.command(command)
+          }
+          document.addEventListener('keydown', onKeyDown, true)
+          return () => document.removeEventListener('keydown', onKeyDown, true)
+        }, 'dsh-novels: reading hotkeys')
 
         // One load-time probe: the Host log records it, so a broken build shows
         // up there before the panel is ever opened.

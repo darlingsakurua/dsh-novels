@@ -9,14 +9,15 @@ conversation's own typography.
 
 <img width="900" alt="Novel shelf inside DeepSeek Harness" src="docs/shelf.jpg">
 
-Status: **0.2.0** — upload (`.txt` and `.epub`), shelf, reader, progress restore, rename, delete,
+Status: **0.3.0** — upload (`.txt` and `.epub`), shelf, reader, progress restore, rename, delete,
 reader prefs (font size, line height, page width, inline line count), upload
 progress, long-book
 table-of-contents grouping, empty/error/loading states, **show or open the folder
-that holds your uploaded files**, and an **inline mode** that prints one to five
+that holds your uploaded files**, an **inline mode** that prints one to five
 lines of
 the current chapter at the bottom of the conversation instead of taking the whole
-centre column.
+centre column, **bookmarks with a jump-back list**, and **chapter editing** (rename,
+merge into the previous chapter, split at the cursor).
 
 Features:
 
@@ -25,9 +26,13 @@ Features:
   font, size, indent and line height).
 - The sidebar 书架 icon opens the full shelf whenever no novel is on screen, and
   only closes the inline strip when one is — it never takes the centre column by
-  surprise. The reader's **Inline mode** button hands the open book to the strip
-  and returns the centre column to the chat; double-clicking the strip (or its ⤢
-  button) brings the full reader back.
+  surprise.
+- The shelf header carries the **Inline mode** switch: with it on, clicking
+  **阅读** on a book drops that book straight into the strip and hands the centre
+  column back to the chat; with it off the same click opens the full reader.
+  Double-clicking the strip (or its ⤢ button) brings the full reader back. The
+  switch is a reader preference (`prefs.inlineMode`), so it survives reloads and
+  restarts.
 
 - Import `.txt` or `.epub` by button or drag & drop; 20 MB cap, UTF-8/BOM/GB18030/GBK/Big5/UTF-16.
 - EPUB is unpacked in the client (the browser's own `DecompressionStream`), so
@@ -51,11 +56,14 @@ Features:
   replaced before the name touches the disk. Older `<id>.txt` layouts migrate on
   the next start.
 - Reader: table of contents, previous/next chapter, font size, line height, page
-  width, **inline mode**, keyboard (← → PageUp PageDown Space j k Esc Ctrl±),
+  width, bookmarks, chapter editing, keyboard (← → PageUp PageDown Space j k Esc Ctrl±),
   chapter counter and a bottom progress line.
 - Inline strip: one to five lines of prose (default five), no title, no buttons, no chapter counter;
-  ← → change chapters, ↓/PageUp/PageDown/j/Space move one window forward, ↑/k one
-  window back, Esc hides it.
+  ↑/↓ scroll one line, ←/→ change chapter, PageUp/PageDown/Space/j/k page by one
+  window, Esc hides it.
+  Those four arrows work from anywhere in the window while the strip is open, and
+  `Ctrl+Shift+B` shows or hides it; arrows keep their normal meaning while the
+  caret sits in a text field.
   One key press moves exactly one window (a two-line window advances two lines, a
   one-line window one line) and the position always lands on a line boundary: the
   strip sums the rendered paragraph heights and steps by line index, so a
@@ -67,6 +75,20 @@ Features:
   cannot resize the strip. It scrolls (the whole chapter stays in the DOM) instead
   of cutting the text, and it reads the newest assistant message's computed
   font/line-height/width/indent so it looks like part of the conversation.
+- Bookmarks: the ⚑ button in the reader toolbar drops a mark at the current
+  place (chapter, character offset, percentage, the first ~40 characters as a
+  label) and opens the list; a row jumps the reader back there. The panel shows
+  the chapter for every mark, and the same hint opens an empty list instead of a
+  blank panel. Marks live in `library.json`, are capped at 100, and a second mark
+  within 60 characters of an existing one in the same chapter is deduplicated.
+- Chapter editing: **目录 → 编辑章节** turns every contents row into an inline
+  rename field and exposes two tools per row — merge into the previous chapter
+  and split at the current reading position. Editing only rewrites the chapter
+  map (`chapters.json`), never the text: a merge walks the surviving chapter
+  start back to the earlier heading, a split cuts at the character offset the
+  reader is scrolled to (refused at the very start of a chapter). Reading
+  position and every bookmark are re-anchored through their character offset, so
+  a merge or split never moves the reader to a different paragraph.
 - Reading position (chapter + scroll offset) and reader prefs persist on the Host,
   so they survive a reload and a restart. `/api` ports change every launch, so the
   client keeps no state of its own.
@@ -91,7 +113,7 @@ chapter counter, keyboard navigation.
 | --- | --- | --- |
 | Where | centre column, `main` slot | above the composer, `conversation.input.dock` |
 | Size | whole panel | one to five lines (default five), scrollable |
-| Enter | 书架 icon, or ⤢ in the strip | **Inline mode** button in the reader toolbar |
+| Enter | 书架 icon, or ⤢ in the strip | **Inline mode** switch on in the shelf, then 阅读 on a book |
 | Leave | ← 返回书架 | 书架 icon, Esc, or ⤢ back to the panel |
 
 The strip has no chrome: no title, no toolbar, no chapter number. Its typography is
@@ -196,7 +218,10 @@ carry the browser session the shell already forwards).
 | DELETE | `/books/{id}` | remove book and its files |
 | POST | `/reveal` | open the `books/` folder in the OS file manager |
 | POST | `/books/{id}/reveal` | reveal + select that book's `.txt` |
-| PATCH | `/prefs` | `{fontSize, lineHeight, measure, fontFamily}` |
+| POST | `/books/{id}/bookmarks` | `{chapterIndex, offsetChars, percent, excerpt}` → bookmark |
+| DELETE | `/books/{id}/bookmarks/{bookmarkId}` | drop one bookmark |
+| PUT | `/books/{id}/chapters` | replace the chapter map (`{chapters: [{title, start}]}`) |
+| PATCH | `/prefs` | `{fontSize, lineHeight, measure, fontFamily, inlineLines}` |
 
 Envelopes are `{ok: true, ...}` or `{ok: false, error, message}`; request bodies
 are capped at 24 MB for uploads and 64 KB for everything else. The client rejects
@@ -215,6 +240,12 @@ Chapter headings are matched with `^第…[章节回卷篇部集]` and
 one is treated as a false positive and dropped (the previous chapter absorbs
 it); the final chapter is always kept. Files with no heading at all are split
 into 4000-character blocks.
+
+Manual chapter edits (`PUT /books/{id}/chapters`) only rewrite `chapters.json`.
+The Host normalizes the incoming list (sorted, deduplicated, first start forced
+to 0, out-of-range entries dropped), recomputes `chapterCount`, and re-anchors
+the reading position and every bookmark by their character offset, so a merge or
+split never changes which paragraph the reader is on.
 
 Tables of contents above 300 chapters are rendered in blocks of 100 (`1–100`,
 `101–200`, …) with only the block holding the current chapter expanded. Grouping
@@ -256,15 +287,20 @@ These cannot be automated from here (the sandbox cannot start a browser):
    `dc:title`, the chapter list follows the spine, and a chapter's heading is
    printed once, never inside the prose.
 5. Rename a book on the shelf; the reader header follows the new title.
-6. Open a book, click **Inline mode**: the panel disappears and the chosen number
-   of lines (five by default) appears
-   under the last message in the same font/indent, ← → change chapters, ↓ scrolls,
-   Esc hides. Hover the strip and click **1–5** to change the height; reload the
-   window and it stays. The 书架 icon then only closes the strip; with the strip
-   closed it opens the full shelf again.
-7. Toggle the app theme (light/dark): all panel surfaces and text follow the
+6. Turn on **Inline mode** in the shelf header, then click 阅读 on a book: no panel
+   opens, the chosen number of lines (five by default) appears under the last
+   message in the same font/indent, ← → change chapters, ↓ scrolls, Esc hides.
+   Hover the strip and click **1–5** to change the height; reload the window and
+   both the height and the switch stay. Turn the switch off and the same click
+   opens the full reader again. The 书架 icon only closes the strip while one is
+   open; with the strip closed it opens the full shelf.
+7. Bookmark a spot mid-chapter (⚑ → 加书签), scroll somewhere else, then jump back
+   from the list: the reader lands on the same paragraph. Edit chapters (目录 →
+   编辑章节), rename one, merge one into its predecessor, split at the cursor and
+   check that the position and your bookmarks still point at the same text.
+8. Toggle the app theme (light/dark): all panel surfaces and text follow the
    `--dsw-alias-*` tokens.
-8. Disable the plugin (`set_plugin target="include:dsh-novels" enabled=false`):
+9. Disable the plugin (`set_plugin target="include:dsh-novels" enabled=false`):
    the 书架 icon disappears and `/dsh-novels/api/v1/ping` returns 404; re-enable
    and refresh to get it back with the same books.
 
@@ -276,13 +312,49 @@ These cannot be automated from here (the sandbox cannot start a browser):
   (The stylesheet is a `<style>` in `head`, installed imperatively — like the
   shell's own style service does — not DOM inside the panel.)
 - Styles use `--dsw-alias-*` tokens only — no literal colors.
-- Keyboard shortcuts live on the reader container, never on `window`.
+- Reader navigation keys live on the reader container. While the strip is open,
+  the four plain arrows and `Ctrl+Shift+B` are captured on the document so they
+  work anywhere in the window; they skip text fields, never call `focus()` and
+  never select text. Nothing is ever bound on `window`.
 - The API prefix is `/dsh-novels/api/v1`; `/api` belongs to the connection channel.
 
 ## Change log
 
 Every release is summarised here; the README is part of the change, not an
 afterthought.
+
+**0.3.0**
+
+- **Bookmarks.** The reader toolbar's ⚑ button records the current chapter,
+  character offset, percentage and a short excerpt, then opens the list; clicking
+  a row jumps back. Marks live in `library.json` (max 100), are deduplicated
+  within 60 characters in the same chapter, and each row prints its chapter.
+- **Chapter editing.** 目录 → 编辑章节 renames a chapter inline, merges it into
+  the previous one, or splits it at the current reading position. Only
+  `chapters.json` changes — the body is untouched — and the Host re-anchors the
+  reading position plus every bookmark by character offset, so editing never
+  moves the reader to another paragraph. Splitting at the very start of a chapter
+  is refused (it would create an empty chapter).
+- New routes: `POST /books/{id}/bookmarks`,
+  `DELETE /books/{id}/bookmarks/{bookmarkId}`,
+  `PUT /books/{id}/chapters`; `chapterCount` and `updatedAt` follow edits.
+- **The stealth switch moved into the shelf.** An **Inline mode** toggle in the
+  shelf header decides where 阅读 opens a book: on → straight into the strip with
+  the centre column handed back, off → the full reader. It is stored as
+  `prefs.inlineMode`, so it survives a reload; the reader toolbar no longer
+  carries the old button.
+- **Reading keys that never take focus.** While the strip is open, the four
+  arrow keys drive it from anywhere in the window: ↑/↓ scroll one line, ←/→ change
+  chapter — the same gestures as when the strip itself has focus. `Ctrl+Shift+B`
+  shows or hides the strip (a picker when nothing is remembered, the last book
+  otherwise). Keys are captured on the document, so they also work with the
+  composer focused, and the handler only calls `preventDefault` — no `focus()`, no
+  selection change. Arrows inside a text field keep moving the caret, IME
+  composition and modified chords are ignored, and with the strip closed the
+  arrows belong to the shell again.
+- Tests cover the store (dedupe, clamp, re-anchoring through merge and split),
+  the routes (status codes, re-anchoring, invalid bodies) and the reader (add,
+  jump, delete, rename, merge, split).
 
 **0.2.0**
 
