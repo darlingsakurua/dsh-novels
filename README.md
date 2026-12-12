@@ -4,12 +4,12 @@
 
 Read `.txt` and `.epub` novels inside DeepSeek Harness: import a file, get
 chapters split automatically, and read it in a full panel next to the
-conversation — or as five quiet lines under the last message, in the
-conversation's own typography.
+conversation — or as five quiet lines under the last message, in a fixed
+reading font.
 
 <img width="900" alt="Novel shelf inside DeepSeek Harness" src="docs/shelf.jpg">
 
-Status: **0.3.0** — upload (`.txt` and `.epub`), shelf, reader, progress restore, rename, delete,
+Status: **0.3.1** — upload (`.txt` and `.epub`), shelf, reader, progress restore, rename, delete,
 reader prefs (font size, line height, page width, inline line count), upload
 progress, long-book
 table-of-contents grouping, empty/error/loading states, **show or open the folder
@@ -17,13 +17,15 @@ that holds your uploaded files**, an **inline mode** that prints one to five
 lines of
 the current chapter at the bottom of the conversation instead of taking the whole
 centre column, **bookmarks with a jump-back list**, and **chapter editing** (rename,
-merge into the previous chapter, split at the cursor).
+merge into the previous chapter, split at the cursor). The strip and the reader
+keep their own reading font, so a workspace theme cannot recolour, squeeze or
+re-font a book.
 
 Features:
 
 - Two ways to read the same book: the **full panel** (shelf + reader) or the
-  **inline strip** (one to five lines above the composer, dressed in the transcript's own
-  font, size, indent and line height).
+  **inline strip** (one to five lines above the composer, in a fixed reading font
+  at your chosen size and line height).
 - The sidebar 书架 icon opens the full shelf whenever no novel is on screen, and
   only closes the inline strip when one is — it never takes the centre column by
   surprise.
@@ -73,8 +75,8 @@ Features:
   so every line of every paragraph sits on one uniform grid: a short paragraph can
   never leave a blank line inside the window, and scrolling or changing chapters
   cannot resize the strip. It scrolls (the whole chapter stays in the DOM) instead
-  of cutting the text, and it reads the newest assistant message's computed
-  font/line-height/width/indent so it looks like part of the conversation.
+  of cutting the text, and it reads with a fixed font stack
+  (`prefs.fontSize` / `prefs.lineHeight`), so no workspace theme can change the book.
 - Bookmarks: the ⚑ button in the reader toolbar drops a mark at the current
   place (chapter, character offset, percentage, the first ~40 characters as a
   label) and opens the list; a row jumps the reader back there. The panel shows
@@ -117,9 +119,11 @@ chapter counter, keyboard navigation.
 | Leave | ← 返回书架 | 书架 icon, Esc, or ⤢ back to the panel |
 
 The strip has no chrome: no title, no toolbar, no chapter number. Its typography is
-copied from the newest assistant message (font size, line height, family, colour,
-column width, left indent) via `typographyFrom()`, so the prose sits on the
-same grid as the surrounding prose.
+its own: a fixed horizontal font stack (system UI fonts, then Microsoft YaHei /
+PingFang SC), the size and line height from `prefs`, and the theme's body colour. It
+deliberately does **not** sample the chat's computed style — 0.3.0 did that, and a
+workspace whose markdown pane had a narrow measure and a link-blue colour squeezed
+the strip into a one-character column of blue vertical text.
 
 Hovering the strip reveals five small buttons on its top-right corner: **1–5** set
 how many lines are shown. They are shown only while the pointer is over the strip;
@@ -289,7 +293,7 @@ These cannot be automated from here (the sandbox cannot start a browser):
 5. Rename a book on the shelf; the reader header follows the new title.
 6. Turn on **Inline mode** in the shelf header, then click 阅读 on a book: no panel
    opens, the chosen number of lines (five by default) appears under the last
-   message in the same font/indent, ← → change chapters, ↓ scrolls, Esc hides.
+   message in the reading font, ← → change chapters, ↓ scrolls, Esc hides.
    Hover the strip and click **1–5** to change the height; reload the window and
    both the height and the switch stay. Turn the switch off and the same click
    opens the full reader again. The 书架 icon only closes the strip while one is
@@ -322,6 +326,23 @@ These cannot be automated from here (the sandbox cannot start a browser):
 
 Every release is summarised here; the README is part of the change, not an
 afterthought.
+
+**0.3.1**
+
+- **Reading no longer borrows the chat's typography.** 0.3.0 sampled the rendered
+  chat markdown (font family, size, colour, column width, left indent) and copied it
+  onto the strip. In a workspace whose markdown pane had a narrow measure and a
+  link-blue colour, that squeezed the strip into a one-character column of blue
+  vertical text; and every workspace switch silently re-fonted the book. The strip
+  and the full reader now use their own fixed stack (`system-ui`,
+  `Microsoft YaHei`, `PingFang SC`, …), their own size from
+  `prefs.fontSize`/`prefs.lineHeight`, the theme's body colour, and an explicit
+  horizontal writing mode.
+- The strip's line box is derived from the same preferences
+  (`round(fontSize × lineHeight)`), so one arrow key is one line in every workspace,
+  and a workspace's font no longer changes how many characters fit on a line.
+- Tests: the render harness no longer needs a markdown sample to compute metrics,
+  and the checks assert a horizontal, workspace-independent font.
 
 **0.3.0**
 

@@ -73,28 +73,28 @@ window.__ModuleLoader__.load({
     /** The strip can be squeezed to one line or opened up to five. */
     const INLINE_MIN_LINES = 1
     const INLINE_MAX_LINES = 5
-    /** Line box assumed while the transcript's own line height is unknown: 1.7em. */
-    const INLINE_LINE_RATIO = 1.7
     /**
-     * One line box, as a CSS length: the transcript's measured line height when
-     * there is one, otherwise `line-height: 1.7` em (which the strip inherits).
+     * One line box, as a CSS length, from the reader's own type: font size times
+     * line height ratio. Never from the page around it.
      */
-    function inlineLineBox(typo) {
-      const measured = Number.parseFloat(typo?.lineHeight)
-      if (Number.isFinite(measured) && measured > 0) return `${Math.round(measured)}px`
-      return `${INLINE_LINE_RATIO}em`
+    function inlineLineBox(type) {
+      const size = Number(type?.fontSize)
+      const ratio = Number(type?.lineHeight)
+      const px =
+        Number.isFinite(size) && size > 0 && Number.isFinite(ratio) && ratio > 0
+          ? Math.round(size * ratio)
+          : INLINE_LINE_FALLBACK
+      return `${px}px`
     }
     /**
      * Height for `count` lines: a fixed box, never re-measured from the content.
      * Keeping it constant is what stops the strip (and the composer dock) from
      * resizing while the prose scrolls or the chapter changes.
      */
-    function inlineStripHeight(count, typo) {
+    function inlineStripHeight(count, type) {
       const lines = Math.max(INLINE_MIN_LINES, Math.min(INLINE_MAX_LINES, Math.round(Number(count) || INLINE_MAX_LINES)))
-      const box = inlineLineBox(typo)
-      const px = Number.parseFloat(box)
-      if (box.endsWith('px')) return `${Math.round(px * lines)}px`
-      return `${(lines * INLINE_LINE_RATIO).toFixed(1)}em`
+      const px = Number.parseFloat(inlineLineBox(type))
+      return `${Math.round(px * lines)}px`
     }
     /**
      * Top offsets, relative to the scroller, where a line of prose starts.
@@ -175,9 +175,10 @@ window.__ModuleLoader__.load({
      * stylesheet. A stale or blocked sheet must never let one chapter's text
      * stretch the composer area over the conversation.
      *
-     * Width, margins and fonts are not fixed here: they are copied from a real
-     * transcript paragraph at mount (see `typographyFrom`), so the prose looks
-     * exactly like the conversation around it.
+     * Width and font are fixed here as well: the strip keeps the reader's own
+     * type (see `novelType`) instead of borrowing the surrounding transcript's,
+     * so a themed workspace cannot recolour it or squeeze it into a one-letter
+     * column.
      */
     const INLINE_BOX_STYLE = {
       position: 'relative',
@@ -900,50 +901,25 @@ window.__ModuleLoader__.load({
     }
 
     /**
-     * Copies the transcript's own typography onto the inline strip: the same
-     * font, size, line height, colour, letter spacing, and the same text
-     * column (width and left edge) as a real assistant paragraph. Picking the
-     * numbers up from the live DOM beats hard-coding them — the shell's tokens
-     * change between builds and between themes.
+     * The novel's own type: one fixed stack plus the saved preferences.
      *
-     * Returns null whenever nothing usable is on screen, in which case the
-     * strip keeps its neutral defaults.
+     * The strip used to copy the computed font, colour and text column of a
+     * transcript paragraph at mount. That made the prose follow whatever theme
+     * the current workspace had: a themed workspace recoloured it blue, a
+     * narrow element elsewhere on the page became the sampled column so the
+     * text wrapped one character per line, and switching workspaces changed the
+     * font mid-book. Typography is now a property of the reader, not of the
+     * page around it.
      */
-    function typographyFrom(doc, outer) {
-      try {
-        if (!doc || typeof doc.querySelectorAll !== 'function' || typeof getComputedStyle !== 'function') return null
-        const markdown = Array.from(doc.querySelectorAll('[class*="_markdown_"]'))
-          .filter((node) => {
-            try {
-              const box = node.getBoundingClientRect()
-              return Boolean(box) && box.width > 0
-            } catch {
-              return false
-            }
-          })
-          .pop()
-        if (!markdown || typeof markdown.getBoundingClientRect !== 'function') return null
-        const computed = getComputedStyle(markdown)
-        const text = markdown.getBoundingClientRect()
-        if (!text || !(text.width > 0)) return null
-        let left = 0
-        if (outer && typeof outer.getBoundingClientRect === 'function') {
-          const box = outer.getBoundingClientRect()
-          left = Math.max(0, Math.round(text.left - box.left))
-        }
-        return {
-          fontSize: computed.fontSize,
-          lineHeight: computed.lineHeight,
-          fontFamily: computed.fontFamily,
-          fontWeight: computed.fontWeight,
-          color: computed.color,
-          letterSpacing: computed.letterSpacing === 'normal' ? undefined : computed.letterSpacing,
-          width: Math.round(text.width),
-          marginLeft: left,
-        }
-      } catch {
-        return null
-      }
+    const NOVEL_FONT =
+      'system-ui,-apple-system,"Segoe UI","Microsoft YaHei","PingFang SC",sans-serif'
+
+    function novelType(prefs) {
+      const size = Number(prefs?.fontSize)
+      const ratio = Number(prefs?.lineHeight)
+      const fontSize = Number.isFinite(size) && size > 0 ? Math.round(size) : 18
+      const lineHeight = Number.isFinite(ratio) && ratio > 0 ? ratio : 1.9
+      return { fontSize, lineHeight, fontFamily: NOVEL_FONT }
     }
 
     /* ----------------------------------------------------------------- API -- */
@@ -1114,8 +1090,6 @@ window.__ModuleLoader__.load({
       const tall = React.useRef(null)
       /* Offset (in characters) to restore when the next chapter body renders. */
       const restoreRef = React.useRef(0)
-      /* Typography borrowed from a live transcript paragraph. */
-      const [typo, setTypo] = React.useState(null)
       /* `inlineLines` is a profile preference: read it from the library instead
          of duplicating it in the panel's state, so both views agree. */
       const [prefs, setPrefs] = React.useState(null)
@@ -1233,15 +1207,14 @@ window.__ModuleLoader__.load({
       )
 
       /**
-       * Real line box, in px: the transcript's, the strip's, then a constant.
-       *
-       * The borrowed value is rounded exactly like `inlineLineBox()` rounds it, so
-       * `windowLines(clientHeight, measureLine())` divides the fixed window height
-       * by the very same number the height was built from.
+       * Real line box, in px: the reader's own font size times its line height,
+       * then whatever the host reports. Rounded exactly like `inlineLineBox()`
+       * rounds it, so `windowLines(clientHeight, measureLine())` divides the
+       * fixed window height by the very same number the height was built from.
        */
       const measureLine = (node = tall.current) => {
-        const borrowed = Number.parseFloat(typo?.lineHeight)
-        if (Number.isFinite(borrowed) && borrowed > 0) return Math.round(borrowed)
+        const own = Math.round(Number(type.fontSize) * Number(type.lineHeight))
+        if (Number.isFinite(own) && own > 0) return own
         try {
           if (typeof getComputedStyle === 'function' && node) {
             const measured = Number.parseFloat(getComputedStyle(node).lineHeight)
@@ -1380,47 +1353,32 @@ window.__ModuleLoader__.load({
 
       const chapterText = bodyText.slice(0, INLINE_DOM_CHARS)
 
-      /* Borrow the transcript's typography (font, size, line height, colour and
-         the text column's left edge and width) as soon as something is on
-         screen, and again whenever the window is resized. Hooks stay above the
-         early return so the count never changes between renders. */
-      React.useEffect(() => {
-        const measure = () => {
-          const next = typographyFrom(typeof document === 'undefined' ? null : document, tall.current)
-          if (next) setTypo(next)
-        }
-        measure()
-        let remove = null
-        try {
-          if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
-            window.addEventListener('resize', measure)
-            remove = () => window.removeEventListener('resize', measure)
-          }
-        } catch {
-          remove = null
-        }
-        return remove ?? undefined
-      }, [chapterText])
-
       const lines = Math.max(
         INLINE_MIN_LINES,
         Math.min(INLINE_MAX_LINES, Math.round(Number(prefs?.inlineLines) || INLINE_MAX_LINES)),
       )
-      /* Fixed window: always exactly `lines` line boxes, never re-measured from
-         the text. A constant height is what keeps the strip (and the composer
-         dock above it) from resizing while the prose scrolls or chapters
-         change, so the page never jitters. */
-      const boxHeight = inlineStripHeight(lines, typo)
+      /* The strip's type comes from the reader's own preferences: same font and
+         metrics as the full reader, and independent of the workspace theme. */
+      const type = novelType(prefs)
+      const boxHeight = inlineStripHeight(lines, type)
       const boxStyle = {
         ...INLINE_BOX_STYLE,
         height: boxHeight,
         maxHeight: boxHeight,
       }
+      const textStyle = {
+        ...INLINE_TEXT_STYLE,
+        fontFamily: type.fontFamily,
+        fontSize: `${type.fontSize}px`,
+        lineHeight: String(type.lineHeight),
+        writingMode: 'horizontal-tb',
+        textOrientation: 'mixed',
+      }
 
-      /* Line count, borrowed typography or chapter changed: start on a line. */
+      /* Line count, borrowed type or chapter changed: start on a line. */
       React.useEffect(() => {
         snapWindow()
-      }, [lines, typo, chapterText])
+      }, [lines, type.fontSize, type.lineHeight, chapterText])
 
       /* Changing the height applies locally at once; the PATCH only confirms
          the preference for the next window and for the reader tab. */
@@ -1469,12 +1427,11 @@ window.__ModuleLoader__.load({
           h(
             'div',
             { className: 'dnv-inline', style: boxStyle, ref: tall },
-            h('div', { className: 'dnv-inlineText', style: INLINE_TEXT_STYLE }, loaded.error ?? t('inlineEmpty')),
+            h('div', { className: 'dnv-inlineText', style: textStyle }, loaded.error ?? t('inlineEmpty')),
           ),
           lineButtons,
         )
       }
-      const textStyle = typo ? { ...INLINE_TEXT_STYLE, ...typo } : INLINE_TEXT_STYLE
       const paragraphs = chapterText
         .split(/\n+/)
         .map((line) => line.trim())
@@ -2440,6 +2397,9 @@ window.__ModuleLoader__.load({
       const pageStyle = {
         fontSize: `${fontSize}px`,
         lineHeight: String(lineHeight),
+        fontFamily: NOVEL_FONT,
+        writingMode: 'horizontal-tb',
+        textOrientation: 'mixed',
         '--dnv-measure': `${measure}px`,
       }
 
@@ -3022,7 +2982,8 @@ window.__ModuleLoader__.load({
         epubToBook,
         resolveHref,
         fittedReaderHeight,
-        typographyFrom,
+        novelType,
+        novelFont: NOVEL_FONT,
         pickCurrentBook,
         inlineStrip,
         hotkeyCommand,
