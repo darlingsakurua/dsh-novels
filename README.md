@@ -9,7 +9,7 @@ reading font.
 
 <img width="900" alt="Novel shelf inside DeepSeek Harness" src="docs/shelf.jpg">
 
-Status: **0.3.1** — upload (`.txt` and `.epub`), shelf, reader, progress restore, rename, delete,
+Status: **0.3.2** — upload (`.txt` and `.epub`), shelf, reader, progress restore, rename, delete,
 reader prefs (font size, line height, page width, inline line count), upload
 progress, long-book
 table-of-contents grouping, empty/error/loading states, **show or open the folder
@@ -326,6 +326,22 @@ These cannot be automated from here (the sandbox cannot start a browser):
 
 Every release is summarised here; the README is part of the change, not an
 afterthought.
+
+**0.3.2**
+
+- **The inline strip now lines up with itself.** Its line box was set as a ratio
+  (`1.9 × 18 = 34.2px`) while the window height and the keyboard stepping worked
+  in whole pixels, so every paragraph came out slightly taller than the lines
+  summed from it. The error piled up down the chapter until a one-line window cut
+  through the middle of two lines. The strip now pins its line height in whole
+  pixels — the same number its window and its stepping use.
+- **Switching workspaces no longer flashes a larger font.** A workspace switch
+  remounts the panel before the host has answered with your preferences, so the
+  strip used to paint one frame at the default size and then jump to yours. The
+  last confirmed preferences are now remembered by the module, so a remount paints
+  at your size on its first frame; on the very first load the text waits for the
+  host's answer instead of painting at the wrong size.
+- Nothing else changed: no new endpoints, no data migration, no settings.
 
 **0.3.1**
 

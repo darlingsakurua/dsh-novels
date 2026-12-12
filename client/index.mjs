@@ -922,6 +922,21 @@ window.__ModuleLoader__.load({
       return { fontSize, lineHeight, fontFamily: NOVEL_FONT }
     }
 
+    /* The last preferences the host confirmed. Workspace switches remount the
+       panel (and the dock) but not this module, so remembering them here is what
+       keeps the first frame after a switch at the reader's own size instead of
+       the default one, which then jumps. */
+    let confirmedPrefs = null
+
+    function rememberPrefs(prefs) {
+      if (prefs && typeof prefs === 'object') confirmedPrefs = prefs
+      return confirmedPrefs
+    }
+
+    function recallPrefs() {
+      return confirmedPrefs
+    }
+
     /* ----------------------------------------------------------------- API -- */
 
     function apiPath(suffix) {
@@ -1091,14 +1106,15 @@ window.__ModuleLoader__.load({
       /* Offset (in characters) to restore when the next chapter body renders. */
       const restoreRef = React.useRef(0)
       /* `inlineLines` is a profile preference: read it from the library instead
-         of duplicating it in the panel's state, so both views agree. */
-      const [prefs, setPrefs] = React.useState(null)
+         of duplicating it in the panel's state, so both views agree. It starts
+         from the last confirmed values so a remount paints at the right size. */
+      const [prefs, setPrefs] = React.useState(() => recallPrefs())
       React.useEffect(() => {
         let cancelled = false
         fetchJson('library')
           .then((result) => {
             if (cancelled) return
-            if (result.ok && result.body?.ok) setPrefs(result.body.prefs ?? null)
+            if (result.ok && result.body?.ok) setPrefs(rememberPrefs(result.body.prefs ?? null))
           })
           .catch(() => {})
         return () => {
@@ -1370,7 +1386,11 @@ window.__ModuleLoader__.load({
         ...INLINE_TEXT_STYLE,
         fontFamily: type.fontFamily,
         fontSize: `${type.fontSize}px`,
-        lineHeight: String(type.lineHeight),
+        /* The line box must be exactly the integer the window height and the
+           stepping arithmetic use. A ratio (1.9 × 18 = 34.2px) makes every
+           paragraph half a pixel taller than the lines summed from it, and the
+           error accumulates until a one-line window shows two half lines. */
+        lineHeight: inlineLineBox(type),
         writingMode: 'horizontal-tb',
         textOrientation: 'mixed',
       }
@@ -1384,14 +1404,14 @@ window.__ModuleLoader__.load({
          the preference for the next window and for the reader tab. */
       const changeLines = (next) => {
         const wanted = Math.max(INLINE_MIN_LINES, Math.min(INLINE_MAX_LINES, next))
-        setPrefs((current) => ({ ...(current ?? {}), inlineLines: wanted }))
+        setPrefs((current) => rememberPrefs({ ...(current ?? {}), inlineLines: wanted }))
         fetchJson('prefs', {
           method: 'PATCH',
           headers: { 'content-type': 'application/json' },
           body: JSON.stringify({ inlineLines: wanted }),
         })
           .then((result) => {
-            if (result.ok && result.body?.ok) setPrefs(result.body.prefs ?? null)
+            if (result.ok && result.body?.ok) setPrefs(rememberPrefs(result.body.prefs ?? null))
           })
           .catch(() => {})
       }
@@ -1419,6 +1439,11 @@ window.__ModuleLoader__.load({
       )
 
       if (!current) return null
+
+      /* Until the host has answered with the reader's preferences the type is
+         unknown; painting with the defaults first is the flash that showed a
+         larger font for a frame after every workspace switch. */
+      if (prefs === null) return null
 
       if (!chapterText) {
         return h(
@@ -2019,9 +2044,14 @@ window.__ModuleLoader__.load({
       const initial = Math.max(0, book?.progress?.chapterIndex ?? 0)
       const [index, setIndex] = React.useState(initial)
       const [tocOpen, setTocOpen] = React.useState(false)
-      const [fontSize, setFontSize] = React.useState(prefs?.fontSize ?? 18)
-      const [lineHeight, setLineHeight] = React.useState(prefs?.lineHeight ?? 1.9)
-      const [measure, setMeasure] = React.useState(Math.min(MAX_MEASURE, Math.max(MIN_MEASURE, prefs?.measure ?? 720)))
+      /* Last confirmed values, not the defaults: after a workspace switch the
+         panel remounts before the host answers, and starting at 18px made the
+         page flash larger for a frame. */
+      const knownPrefs = prefs ?? recallPrefs()
+      const knownType = novelType(knownPrefs)
+      const [fontSize, setFontSize] = React.useState(knownType.fontSize)
+      const [lineHeight, setLineHeight] = React.useState(knownType.lineHeight)
+      const [measure, setMeasure] = React.useState(Math.min(MAX_MEASURE, Math.max(MIN_MEASURE, knownPrefs?.measure ?? 720)))
       /** Fraction of the whole book read so far, for the strip under the footer. */
       const [readPercent, setReadPercent] = React.useState(0)
       const [marksOpen, setMarksOpen] = React.useState(false)
@@ -2034,9 +2064,9 @@ window.__ModuleLoader__.load({
       const restoredRef = React.useRef(false)
       const previousIndex = React.useRef(initial)
       const savedPrefs = React.useRef({
-        fontSize: prefs?.fontSize ?? 18,
-        lineHeight: prefs?.lineHeight ?? 1.9,
-        measure: prefs?.measure ?? 720,
+        fontSize: knownType.fontSize,
+        lineHeight: knownType.lineHeight,
+        measure: knownPrefs?.measure ?? 720,
       })
       const progressTimer = React.useRef(null)
       const latest = React.useRef({ index: initial, fraction: 0 })
@@ -2594,7 +2624,15 @@ window.__ModuleLoader__.load({
 
     function NovelsPanel(props) {
       const t = props.t ?? ((key) => key)
-      const [library, setLibrary] = React.useState({ loading: true, books: [], prefs: null, error: null, notice: null })
+      const [library, setLibrary] = React.useState({
+        loading: true,
+        books: [],
+        /* Seeded from the last confirmed answer: a remount (workspace switch)
+           then opens at the reader's own type instead of the defaults. */
+        prefs: recallPrefs(),
+        error: null,
+        notice: null,
+      })
       const [view, setView] = React.useState({ name: 'shelf' })
       const [reader, setReader] = React.useState({ loading: false, text: null, chapters: [], error: null })
       const [busyBookId, setBusyBookId] = React.useState(null)
@@ -2608,7 +2646,7 @@ window.__ModuleLoader__.load({
           setLibrary({
             loading: false,
             books: result.body.books ?? [],
-            prefs: result.body.prefs ?? null,
+            prefs: rememberPrefs(result.body.prefs ?? null),
             dataDir: result.body.dataDir ?? null,
             error: null,
             notice: notice ?? null,
@@ -2831,14 +2869,15 @@ window.__ModuleLoader__.load({
       }, [t])
 
       const changePrefs = React.useCallback(async (patch) => {
-        setLibrary((state) => ({ ...state, prefs: { ...(state.prefs ?? {}), ...patch } }))
+        setLibrary((state) => ({ ...state, prefs: rememberPrefs({ ...(state.prefs ?? {}), ...patch }) }))
         try {
           const result = await fetchJson('prefs', {
             method: 'PATCH',
             headers: { 'content-type': 'application/json' },
             body: JSON.stringify(patch),
           })
-          if (result.ok && result.body?.ok) setLibrary((state) => ({ ...state, prefs: result.body.prefs }))
+          if (result.ok && result.body?.ok)
+            setLibrary((state) => ({ ...state, prefs: rememberPrefs(result.body.prefs) }))
         } catch {
           /* the local value already applies; persistence can retry next change */
         }
@@ -2984,6 +3023,8 @@ window.__ModuleLoader__.load({
         fittedReaderHeight,
         novelType,
         novelFont: NOVEL_FONT,
+        rememberPrefs,
+        recallPrefs,
         pickCurrentBook,
         inlineStrip,
         hotkeyCommand,
