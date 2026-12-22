@@ -9,7 +9,7 @@ reading font.
 
 <img width="900" alt="Novel shelf inside DeepSeek Harness" src="docs/shelf.jpg">
 
-Status: **0.3.2** — upload (`.txt` and `.epub`), shelf, reader, progress restore, rename, delete,
+Status: **0.4.2** — upload (`.txt` and `.epub`), shelf, reader, progress restore, rename, delete,
 reader prefs (font size, line height, page width, inline line count), upload
 progress, long-book
 table-of-contents grouping, empty/error/loading states, **show or open the folder
@@ -207,8 +207,10 @@ books/<id>.chapters.json  [{i, title, start}]
 
 ## API
 
-All routes are gated exactly like the shipped `/api` channel (the request must
-carry the browser session the shell already forwards).
+Every route registers with `auth: 'required'`: the web server resolves
+`webserver/authorize` (origin and credentials, with Connection supplying the
+decision) before the handler runs; the plugin no longer checks the Connection
+service itself.
 
 | Method | Path | Purpose |
 | --- | --- | --- |
@@ -326,6 +328,37 @@ These cannot be automated from here (the sandbox cannot start a browser):
 
 Every release is summarised here; the README is part of the change, not an
 afterthought.
+
+**0.4.2**
+
+- **License switched from MIT to MITNC-1.0 (MIT + NO CLAUDE License).**
+  `LICENSE` now carries the MITNC-1.0 text with the project's own copyright
+  line; `package.json` declares `SEE LICENSE IN LICENSE` and both READMEs link
+  to the new license. Versions published before this one stay under MIT.
+- Also ships the 0.4.0 and 0.4.1 changes listed below (conversation view; auth
+  aligned with the new DSH surface).
+
+**0.4.1**
+
+- **Auth aligned with the new DSH surface.** The web server now declares `auth`
+  on routes (default `required`) and resolves origin and credentials through
+  `webserver/authorize` before invoking the handler. Connection no longer
+  exposes `requestRejection`, so the old manual check made every call return
+  503 ("connection service not ready"). Routes now declare `auth: 'required'`
+  explicitly and rely on host admission.
+- Nothing else changed: no new endpoints, no data migration, no settings.
+
+**0.4.0**
+
+- **The novel can be one of the conversation's own views.** Next to the shipped
+  对话 / 轨迹 / 上下文 views there is now a 小说 view: pick it and the shelf and
+  reader fill the whole conversation body, with the composer staying exactly
+  where it is at the bottom — reading looks like one very long conversation. It
+  registers through the host's own view slot, so no shell class name or DOM
+  structure is touched and a host layout change cannot break it.
+- The full panel and the bottom inline strip are unchanged; all three entries
+  read the same book and stay out of each other's way.
+- Nothing else moved: no new endpoints, no data migration, no new settings.
 
 **0.3.2**
 
@@ -473,4 +506,7 @@ afterthought.
 
 ## License
 
-[MIT](LICENSE) © 2026 darlingsakurua
+[MITNC-1.0 (MIT + NO CLAUDE License)](LICENSE) © 2026 darlingsakurua
+
+Switched from MIT to MITNC-1.0 on 2026-12-22. Versions published before that
+stay under the MIT license they shipped with.

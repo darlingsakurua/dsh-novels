@@ -1,8 +1,8 @@
 {
   "name": "dsh-novels",
-  "version": "0.3.2",
+  "version": "0.4.2",
   "description": "Read .txt novels inside DeepSeek Harness: import a file, get chapters split automatically, and read it in a panel next to the conversation.",
-  "license": "MIT",
+  "license": "SEE LICENSE IN LICENSE",
   "author": "darlingsakurua",
   "type": "module",
   "keywords": [

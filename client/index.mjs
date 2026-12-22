@@ -224,6 +224,13 @@ window.__ModuleLoader__.load({
      * so the shipped icon stays where it is; that panel only toggles the strip.
      */
     const FULL_PANEL_KEY = 'novels-full'
+    /**
+     * Conversation-view id of the shelf and reader. A view renders inside the
+     * conversation body, next to the shipped 对话/轨迹/上下文 views, so the
+     * composer stays where it is and the text fills the area above it without
+     * any layout patching of the shell's own DOM.
+     */
+    const CONVERSATION_VIEW_ID = 'novels-view'
 
     /**
      * Height to pin on the reader root: from its own top edge to the bottom of
@@ -3119,6 +3126,23 @@ window.__ModuleLoader__.load({
         ctx.slots.inject('main', () =>
           ctx.slots.register(
             { name: 'main', key: FULL_PANEL_KEY, locale: NS },
+            (slotProps) => h(NovelsPanel, { t: makeT(slotProps?.t) }),
+          ),
+        )
+
+        // The same shelf as a Conversation view: it takes the body area, the
+        // composer keeps its place right below, and the novel reads as if it
+        // were the conversation itself. No shell class names are touched: the
+        // slot is the shell's own contract for "one view at a time".
+        ctx.slots.inject('conversation.view', () =>
+          ctx.slots.register(
+            {
+              name: 'conversation.view',
+              id: CONVERSATION_VIEW_ID,
+              order: 40,
+              label: () => tr('nav'),
+              locale: NS,
+            },
             (slotProps) => h(NovelsPanel, { t: makeT(slotProps?.t) }),
           ),
         )
