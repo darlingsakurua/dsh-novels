@@ -6,7 +6,7 @@
 
 <img width="900" alt="DeepSeek Harness 中的书架界面" src="docs/shelf.jpg">
 
-状态：**0.4.2** —— 导入（`.txt` 与 `.epub`）、书架、阅读器、进度恢复、改名、删除、阅读偏好（字号、行距、页宽、内联行数）、上传进度、长书目录分组、空/错误/加载状态、**查看 / 直接打开已上传文件所在位置**、**书签与一键跳回**、**章节编辑（改名 / 并为上一章 / 拆章）**，以及**隐身模式**：把当前章节的一到五行显示在对话区底部，不再占满中间整列。
+状态：**0.5.0** —— 导入（`.txt` 与 `.epub`）、书架、阅读器、进度恢复、改名、删除、阅读偏好（字号、行距、页宽、内联行数）、上传进度、长书目录分组、空/错误/加载状态、**查看 / 直接打开已上传文件所在位置**、**书签与一键跳回**、**章节编辑（改名 / 并为上一章 / 拆章）**，**隐身模式**（把当前章节的一到五行显示在对话区底部，不再占满中间整列），以及**在线书源、自动分类与 Edge TTS 听书**。
 
 ## 功能
 
@@ -27,6 +27,9 @@
 - 章节编辑：**目录 → 编辑章节** 会把目录的每一行变成可改名输入框，并给每行两个工具 —— 并为上一章、从当前阅读位置拆成新章。编辑只改分章表（`chapters.json`），不动正文：合并会把存活章节的起点拉回到更早的那个标题，拆分按阅读器当前滚动到的字符偏移切（在章节最开头会被拒绝，因为会切出一个空章）。阅读位置和所有书签都会按字符偏移重新锚定，所以并章、拆章之后你仍然停在同一段。
 - 阅读位置（章节 + 滚动偏移）和阅读偏好持久化在 Host 端，刷新和重启都不会丢。`/api` 端口每次启动都会变，所以客户端不保存任何自身状态。
 - 超过 300 章的长书会启用分组目录（每 100 章一块，只展开当前所在的块）。
+- **在线书源**：书架头部的「书源」进入书源面板，粘贴或从文件导入 Legado `bookSource` JSON（`bookSourceName` / `bookSourceUrl` 必填；读取 `searchUrl` 与 `ruleSearch` / `ruleBookInfo` / `ruleToc` / `ruleContent` 声明式子集，带 `@js` 的字段不执行），一次最多 200 个。输入书名或作者后，一次最多并发搜索 12 个启用的书源，按来源分组显示；点「导入」由 Host 抓取章节和正文，直接建成书架上的一本书（单章失败会被跳过并回报数量）。书源存于 `sources.json`。
+- **自动分类**：每本书带一个分类（玄幻 / 仙侠 / 都市 / 言情 / 科幻 / 悬疑 / 历史 / 武侠 / 游戏 / 其他）。离线关键词规则按书名、作者打分：新建书籍与书源导入时自动归类，书架卡片上的分类下拉可以手动改正；`POST /books/{id}/classify` 还能按标题、作者、简介、类别、标签重新打分。
+- **听书（Edge TTS）**：全屏阅读器工具条有声音下拉（17 个中文声音 + 「自动选音色」）与「♪ 听书」按钮。正文按句切成不超过 900 字的片段，Host 逐段向 Edge 在线语音合成 MP3，浏览器按顺序播放；再点一次（■）停止，换章会自动停止。「自动」按图书分类选声（玄幻→云希、武侠→云健、悬疑→云泽、言情→晓晓……），分类不明时按感叹号/问号密度推断，最后回落到晓晓；手动选择存在 `prefs.ttsVoice`。`POST /tts` 需要联网，响应头 `x-dsh-voice` 报告实际使用的声音。
 
 ## 截图
 
@@ -113,7 +116,16 @@ books/<id>.chapters.json  [{i, title, start}]
 | POST | `/books/{id}/bookmarks` | `{chapterIndex, offsetChars, percent, excerpt}` → 新建书签 |
 | DELETE | `/books/{id}/bookmarks/{bookmarkId}` | 删除一个书签 |
 | PUT | `/books/{id}/chapters` | 替换分章表（`{chapters: [{title, start}]}`） |
-| PATCH | `/prefs` | `{fontSize, lineHeight, measure, fontFamily, inlineLines}` |
+| PATCH | `/prefs` | `{fontSize, lineHeight, measure, fontFamily, inlineLines, inlineMode, ttsVoice}` |
+| GET | `/sources` | 书源列表 |
+| POST | `/sources/import` | `{payload: [...bookSource]}` → 导入书源（≤200 个） |
+| PATCH | `/sources/{id}` | `{enabled}` → 启用 / 停用 |
+| DELETE | `/sources/{id}` | 删除书源 |
+| GET | `/sources/search?q=` | 跨启用的书源搜索（最多 12 个），返回 `{groups, errors}` |
+| POST | `/sources/import-book` | `{sourceId, bookUrl}` → 抓章并创建书籍 |
+| POST | `/books/{id}/classify` | `{title?, author?, intro?, kind?, tags?}` → 重新分类 |
+| GET | `/tts/voices` | 声音列表（含 `genres`） |
+| POST | `/tts` | `{text, voice?, category?, rate?, pitch?}` → `audio/mpeg`（`text` ≤ 5000 字，`voice: 'auto'` 自动选声） |
 
 响应信封统一为 `{ok: true, ...}` 或 `{ok: false, error, message}`；请求体上限：上传 24 MB，其余 64 KB。客户端在读取前就会拒绝超过 20 MB 的文件；Host 端的余量留给 JSON 信封（正文 + 章节偏移）。
 
@@ -138,6 +150,8 @@ node _test/host-api.test.mjs     # 路由、信封、401/403 鉴权、请求上�
 node _test/perf.test.mjs         # 5 MB GB18030 样本端到端
 node _test/render.test.mjs       # 书架 → 上传 → 阅读 → 删除 → 内联条 → epub，无头 React
 node _test/epub.test.mjs         # epub 解包、spine 顺序、HTML→文本、DRM/空文件拒绝
+node _test/sources.test.mjs      # 书源解析、搜索、抓章、分类（mock 网络）
+node _test/tts.test.mjs          # Edge TTS 声音表、自动选声、分句、请求 URL
 ```
 
 `render.test.mjs` 用一个迷你 React（hooks + 静态树）加载真实的客户端 bundle，并把 `fetch` 指向一套接在插件自身 Host 路由上的服务，从而在没有浏览器的情况下跑通浏览器流程。`_test/tmp/` 存放它用的一次性 profile。它的一段覆盖混合行为：图标打开全屏书架、阅读器的内联按钮把同一本书交给内联条、此后图标只负责关闭内联条；最后一段覆盖书签与章节编辑（加书签、跳回、删除、改名、并章、拆章）。
@@ -169,6 +183,13 @@ node _test/epub.test.mjs         # epub 解包、spine 顺序、HTML→文本、
 ## 版本记录
 
 每次改动都记在这里：README 是改动的一部分，不是事后补的说明。
+
+**0.5.0**
+
+- **在线书源（Legado 声明式子集）。** 书架头部新增「书源」按钮，进入书源面板：粘贴或从文件导入 Legado `bookSource` JSON（`bookSourceName` 与 `bookSourceUrl` 必填；读取 `searchUrl`、`ruleSearch`、`ruleBookInfo`、`ruleToc`、`ruleContent`，带 `@js` 的字段不执行），最多 200 个；可启用 / 停用 / 删除。输入书名或作者后，一次最多并发搜索 12 个启用的书源，按来源分组列出结果，点「导入」由 Host 抓取章节与正文并直接建成一本可读的书（单章抓取失败会被跳过并回报数量）。书源存于 `sources.json`。
+- **自动分类。** 每本书带 `category`（玄幻 / 仙侠 / 都市 / 言情 / 科幻 / 悬疑 / 历史 / 武侠 / 游戏 / 其他）；创建书籍与书源导入时按书名、作者的关键词自动归类，书架卡片上的分类下拉可手动改正。`POST /books/{id}/classify` 可按标题、作者、简介、类别、标签重新打分。
+- **听书（Edge TTS）。** 全屏阅读器工具条新增声音下拉（17 个中文声音 + 自动）与「♪ 听书」按钮：正文按句切成 ≤900 字的片段，Host 逐段向 Edge 在线语音 `wss://api.msedgeservices.com` 合成 MP3，浏览器按顺序播放，再点一次（■）停止，换章会自动停止。「自动」按图书分类选声音（玄幻→云希、武侠→云健、悬疑→云泽、言情→晓晓……），分类不明时按标点密度推断，最后回落到晓晓；手动选择存在 `prefs.ttsVoice`。`POST /tts` 接受 `{text, voice, category, rate, pitch}`（`text` ≤5000 字），响应头 `x-dsh-voice` 报告实际使用的声音。
+- 新增测试：`sources.test.mjs`（书源解析、搜索、抓章、分类，mock 网络）、`tts.test.mjs`（声音、选择、分句、请求 URL）；host-api / client-parse / render 增加对应断言。真实 Edge 语音已用一小段文字做过手工合成验证（约 2 秒返回 19 KB MP3）。
 
 **0.4.2**
 

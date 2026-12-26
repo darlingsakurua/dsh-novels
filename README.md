@@ -9,7 +9,7 @@ reading font.
 
 <img width="900" alt="Novel shelf inside DeepSeek Harness" src="docs/shelf.jpg">
 
-Status: **0.4.2** — upload (`.txt` and `.epub`), shelf, reader, progress restore, rename, delete,
+Status: **0.5.0** — upload (`.txt` and `.epub`), shelf, reader, progress restore, rename, delete,
 reader prefs (font size, line height, page width, inline line count), upload
 progress, long-book
 table-of-contents grouping, empty/error/loading states, **show or open the folder
@@ -17,7 +17,8 @@ that holds your uploaded files**, an **inline mode** that prints one to five
 lines of
 the current chapter at the bottom of the conversation instead of taking the whole
 centre column, **bookmarks with a jump-back list**, and **chapter editing** (rename,
-merge into the previous chapter, split at the cursor). The strip and the reader
+merge into the previous chapter, split at the cursor), plus **online book sources,
+automatic genre classification and Edge TTS read-aloud**. The strip and the reader
 keep their own reading font, so a workspace theme cannot recolour, squeeze or
 re-font a book.
 
@@ -96,6 +97,28 @@ Features:
   client keeps no state of its own.
 - Long books (>300 chapters) get a grouped table of contents (100-chapter blocks,
   only the active block expanded).
+- **Online book sources**: the 书源 button in the shelf header opens the source
+  panel. Paste or import Legado `bookSource` JSON (`bookSourceName` /
+  `bookSourceUrl` required; the declarative subset `searchUrl`, `ruleSearch`,
+  `ruleBookInfo`, `ruleToc`, `ruleContent` is read; fields using `@js` are not
+  executed), up to 200 per import. A search queries at most 12 enabled sources
+  concurrently and groups the hits by source; 导入 fetches the chapters through
+  the Host and turns them into a normal shelf book (failed chapters are skipped
+  and counted). Sources live in `sources.json`.
+- **Auto classification**: every book has a `category` (玄幻 / 仙侠 / 都市 / 言情 /
+  科幻 / 悬疑 / 历史 / 武侠 / 游戏 / 其他). A deterministic offline keyword score
+  over title and author classifies new and imported books; the category select on
+  each shelf card corrects it by hand, and `POST /books/{id}/classify` rescores
+  from title, author, intro, kind and tags.
+- **Read-aloud (Edge TTS)**: the reader toolbar has a voice select (17 Chinese
+  voices plus auto) and a ♪ 听书 button. The chapter is split at sentence
+  boundaries into ≤900-character pieces, the Host synthesises each piece to MP3
+  through Edge online speech, and the browser plays them in order; a second
+  click (■) stops, and changing chapter stops too. Auto picks a voice by genre
+  (玄幻→云希, 武侠→云健, 悬疑→云泽, 言情→晓晓, …), then by punctuation density when
+  the genre is unknown, and finally falls back to 晓晓; a manual choice is kept
+  in `prefs.ttsVoice`. `POST /tts` needs a network and reports the voice it
+  actually used in the `x-dsh-voice` header.
 
 ## Screenshots
 
@@ -227,7 +250,16 @@ service itself.
 | POST | `/books/{id}/bookmarks` | `{chapterIndex, offsetChars, percent, excerpt}` → bookmark |
 | DELETE | `/books/{id}/bookmarks/{bookmarkId}` | drop one bookmark |
 | PUT | `/books/{id}/chapters` | replace the chapter map (`{chapters: [{title, start}]}`) |
-| PATCH | `/prefs` | `{fontSize, lineHeight, measure, fontFamily, inlineLines}` |
+| PATCH | `/prefs` | `{fontSize, lineHeight, measure, fontFamily, inlineLines, inlineMode, ttsVoice}` |
+| GET | `/sources` | book source list |
+| POST | `/sources/import` | `{payload: [...bookSource]}` → import sources (≤200) |
+| PATCH | `/sources/{id}` | `{enabled}` → enable / disable |
+| DELETE | `/sources/{id}` | remove a source |
+| GET | `/sources/search?q=` | search up to 12 enabled sources → `{groups, errors}` |
+| POST | `/sources/import-book` | `{sourceId, bookUrl}` → fetch chapters and create a book |
+| POST | `/books/{id}/classify` | `{title?, author?, intro?, kind?, tags?}` → reclassify |
+| GET | `/tts/voices` | voice list (with `genres`) |
+| POST | `/tts` | `{text, voice?, category?, rate?, pitch?}` → `audio/mpeg` (`text` ≤ 5000, `voice: 'auto'` picks one) |
 
 Envelopes are `{ok: true, ...}` or `{ok: false, error, message}`; request bodies
 are capped at 24 MB for uploads and 64 KB for everything else. The client rejects
@@ -269,6 +301,8 @@ node _test/host-api.test.mjs     # routes, envelopes, 401/403 gate, limits
 node _test/perf.test.mjs         # 5 MB GB18030 sample end to end
 node _test/render.test.mjs       # shelf → upload → read → delete → inline strip → epub, headless React
 node _test/epub.test.mjs         # epub unzip, spine order, html→text, DRM/empty refusals
+node _test/sources.test.mjs      # source parsing, search, chapter fetch, classification (mocked network)
+node _test/tts.test.mjs          # Edge TTS voice table, auto pick, sentence split, request URL
 ```
 
 `render.test.mjs` loads the real client bundle with a miniature React (hooks +
@@ -328,6 +362,38 @@ These cannot be automated from here (the sandbox cannot start a browser):
 
 Every release is summarised here; the README is part of the change, not an
 afterthought.
+
+**0.5.0**
+
+- **Online book sources (Legado declarative subset).** A new 书源 button in the
+  shelf header opens the source panel: paste or import Legado `bookSource` JSON
+  (`bookSourceName` and `bookSourceUrl` required; `searchUrl`, `ruleSearch`,
+  `ruleBookInfo`, `ruleToc`, `ruleContent` are read, fields containing `@js` are
+  not executed), up to 200, with enable / disable / delete. Searching a title
+  or author queries at most 12 enabled sources concurrently and groups the hits
+  by source; 导入 lets the Host fetch chapters and body and creates a readable
+  book directly (failed chapters are skipped and counted). Sources live in
+  `sources.json`.
+- **Auto classification.** Every book carries a `category` (玄幻 / 仙侠 / 都市 /
+  言情 / 科幻 / 悬疑 / 历史 / 武侠 / 游戏 / 其他). New and imported books are
+  classified by title and author keywords; the category select on a shelf card
+  corrects it by hand, and `POST /books/{id}/classify` rescores from title,
+  author, intro, kind, tags.
+- **Read-aloud (Edge TTS).** The reader toolbar has a voice select (17 Chinese
+  voices + auto) and a ♪ 听书 button: the chapter is split at sentence
+  boundaries into ≤900-character pieces, the Host synthesises each piece to
+  MP3 through Edge online speech (`wss://api.msedgeservices.com`), and the
+  browser plays them in order; a second click (■) stops, and changing chapter
+  stops too. Auto picks a voice by genre (玄幻→云希, 武侠→云健, 悬疑→云泽,
+  言情→晓晓, …), then by punctuation density, then falls back to 晓晓; a manual
+  choice is kept in `prefs.ttsVoice`. `POST /tts` accepts
+  `{text, voice, category, rate, pitch}` (`text` ≤5000), and `x-dsh-voice`
+  reports the voice actually used.
+- New tests: `sources.test.mjs` (source parsing, search, chapter fetch,
+  classification, mocked network) and `tts.test.mjs` (voices, picking,
+  sentence split, request URL); host-api / client-parse / render gained matching
+  assertions. Real Edge speech was smoke-tested by hand with a short sentence
+  (about 2 s, 19 KB MP3).
 
 **0.4.2**
 

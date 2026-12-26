@@ -231,6 +231,10 @@ window.__ModuleLoader__.load({
      * any layout patching of the shell's own DOM.
      */
     const CONVERSATION_VIEW_ID = 'novels-view'
+    /** Genres the Host emits from `classifyBook`; the shelf lets the reader override. */
+    const BOOK_CATEGORIES = [
+      '玄幻', '仙侠', '武侠', '都市', '历史', '军事', '科幻', '悬疑', '游戏', '奇幻', '言情', '同人', '体育', '其他',
+    ]
 
     /**
      * Height to pin on the reader root: from its own top edge to the bottom of
@@ -240,6 +244,53 @@ window.__ModuleLoader__.load({
     function fittedReaderHeight(ownTop, boxBottom, viewportHeight, min = MIN_READER_HEIGHT) {
       const limit = Number.isFinite(boxBottom) ? Math.min(boxBottom, viewportHeight) : viewportHeight
       return Math.max(min, Math.round(limit - ownTop))
+    }
+
+    /**
+     * Rule-based voice choice, the client-side twin of Host `pickVoice`.
+     * Precedence: explicit voice chosen by the reader → the genre table from
+     * `classifyBook` → sentence punctuation (hot prose vs. tense prose) →
+     * 晓晓 as the safe default.
+     */
+    function pickVoiceFor({ category = '', explicit = '', voices = [], text = '' } = {}) {
+      const list = Array.isArray(voices) ? voices : []
+      const explicitHit = list.find((voice) => voice.id === explicit)
+      if (explicitHit) {
+        return { voice: explicitHit.id, name: explicitHit.name, style: explicitHit.style, reason: 'manual' }
+      }
+      const genre = String(category || '').trim()
+      let best = list.find((voice) => Array.isArray(voice.genres) && voice.genres.includes(genre)) ?? null
+      if (!best && text) {
+        const exclaim = (text.match(/[！!]/g) ?? []).length
+        const question = (text.match(/[？?]/g) ?? []).length
+        if (exclaim > Math.max(3, text.length / 300)) best = list.find((voice) => voice.id === 'zh-CN-YunjianNeural') ?? null
+        else if (question > Math.max(3, text.length / 400)) best = list.find((voice) => voice.id === 'zh-CN-YunzeNeural') ?? null
+      }
+      if (!best) best = list.find((voice) => voice.id === 'zh-CN-XiaoxiaoNeural') ?? list[0] ?? null
+      if (!best) return null
+      return { voice: best.id, name: best.name, style: best.style, reason: genre ? `genre:${genre}` : 'default' }
+    }
+
+    /** Split a chapter into Edge-TTS sized requests on sentence boundaries. */
+    function splitSpeech(text, limit = 900) {
+      const body = String(text ?? '').replace(/\s+/g, ' ').trim()
+      if (!body) return []
+      const max = Math.max(100, Number(limit) || 900)
+      const pieces = []
+      let rest = body
+      while (rest.length > max) {
+        let cut = -1
+        const window = rest.slice(0, max)
+        for (const mark of ['。', '！', '？', '.', '!', '?', '；', ';', '…']) {
+          const at = window.lastIndexOf(mark)
+          if (at > cut) cut = at
+        }
+        if (cut < max * 0.4) cut = max - 1
+        pieces.push(rest.slice(0, cut + 1).trim())
+        rest = rest.slice(cut + 1).trim()
+      }
+      if (rest) pieces.push(rest)
+      return pieces.filter(Boolean)
     }
 
     const zh = {
@@ -318,6 +369,37 @@ window.__ModuleLoader__.load({
       inlineLines: '显示行数',
       inlineLinesHint: '显示 {n} 行',
       inlineEmpty: '书架还是空的',
+      sources: '书源',
+      sourcesTitle: '书源与在线搜索',
+      sourcesBack: '返回书架',
+      sourcesImport: '导入书源',
+      sourcesImportFile: '从文件导入',
+      sourcesPlaceholder: '把 Legado 书源 JSON 粘贴到这里（支持单个、数组或 { sources: [...] }）',
+      sourcesHint: '支持 Legado 声明式规则（CSS / XPath / JSONPath 子集）。@js 规则不会执行。',
+      sourcesNone: '还没有书源',
+      sourcesCount: '{n} 个书源',
+      sourcesImportOk: '书源已导入：新增 {added} 个，更新 {updated} 个',
+      sourcesImportFail: '书源导入失败',
+      sourcesDelete: '删除',
+      sourcesEnable: '启用',
+      sourcesSearchPlaceholder: '输入书名或作者，在所有书源中搜索',
+      sourcesSearch: '搜索',
+      sourcesSearching: '正在搜索…',
+      sourcesNoResult: '没有搜到结果',
+      sourcesImportBook: '导入本书',
+      sourcesImporting: '正在导入 {done}/{total} 章…',
+      sourcesImported: '已导入《{title}》· {category}',
+      sourcesErrors: '有 {n} 个书源搜索失败',
+      sourcesAlready: '该书已在导入中或导入完成',
+      category: '分类',
+      tts: '朗读',
+      ttsStop: '停止',
+      ttsLoading: '正在准备朗读…',
+      ttsVoice: '声音',
+      ttsVoiceAuto: '自动选音色',
+      ttsFailed: '朗读失败',
+      ttsReading: '正在听：{name}（{style}）',
+      ttsHint: '听书：按题材与正文语气自动选音色（Edge TTS，需联网）',
     }
 
     const en = {
@@ -396,6 +478,37 @@ window.__ModuleLoader__.load({
       inlineLines: 'Visible lines',
       inlineLinesHint: 'Show {n} line(s)',
       inlineEmpty: 'The shelf is empty',
+      sources: 'Sources',
+      sourcesTitle: 'Book sources & online search',
+      sourcesBack: 'Back to shelf',
+      sourcesImport: 'Import sources',
+      sourcesImportFile: 'From file',
+      sourcesPlaceholder: 'Paste Legado source JSON here (single, array or { sources: [...] })',
+      sourcesHint: 'Supports declarative Legado rules (CSS / XPath / JSONPath subset). @js rules are not executed.',
+      sourcesNone: 'No sources yet',
+      sourcesCount: '{n} sources',
+      sourcesImportOk: 'Sources imported: {added} new, {updated} updated',
+      sourcesImportFail: 'Source import failed',
+      sourcesDelete: 'Delete',
+      sourcesEnable: 'Enabled',
+      sourcesSearchPlaceholder: 'Type a title or author to search all sources',
+      sourcesSearch: 'Search',
+      sourcesSearching: 'Searching…',
+      sourcesNoResult: 'Nothing found',
+      sourcesImportBook: 'Import book',
+      sourcesImporting: 'Importing {done}/{total} chapters…',
+      sourcesImported: 'Imported “{title}” · {category}',
+      sourcesErrors: '{n} sources failed to search',
+      sourcesAlready: 'This book is already importing or imported',
+      category: 'Genre',
+      tts: 'Read aloud',
+      ttsStop: 'Stop',
+      ttsLoading: 'Preparing speech…',
+      ttsVoice: 'Voice',
+      ttsVoiceAuto: 'Auto voice',
+      ttsFailed: 'Speech failed',
+      ttsReading: 'Listening: {name} ({style})',
+      ttsHint: 'Read aloud: picks a voice by genre and prose mood (Edge TTS, online)',
     }
 
     /* ------------------------------------------------------- text pipeline -- */
@@ -1749,6 +1862,25 @@ window.__ModuleLoader__.load({
 .dnv-pickTitle{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .dnv-pickMeta{flex:none;font-size:11px;color:var(--dsw-alias-label-tertiary)}
 .dnv-pickHint{font-size:12px;color:var(--dsw-alias-label-tertiary);padding:4px 8px}
+.dnv-categorySelect{flex:none;max-width:96px;font-size:11.5px;padding:1px 4px}
+.dnv-voiceSelect{flex:none;max-width:140px;font-size:11.5px;padding:2px 4px}
+.dnv-ttsBtn{flex:none}
+.dnv-sourceBox{display:flex;flex-direction:column;gap:8px;margin-bottom:14px;padding:12px;border:1px solid var(--dsw-alias-border-l1);border-radius:10px}
+.dnv-sourceTextarea{min-height:96px;resize:vertical;font-family:var(--dsw-alias-font-mono,ui-monospace,monospace);font-size:11.5px;line-height:1.5}
+.dnv-sourceActions{display:flex;flex-wrap:wrap;align-items:center;gap:8px}
+.dnv-sourceList{display:flex;flex-direction:column;gap:4px;margin-bottom:14px}
+.dnv-sourceRow{display:flex;align-items:center;gap:8px;min-width:0;padding:4px 0;border-bottom:1px solid var(--dsw-alias-border-l1);font-size:12.5px}
+.dnv-sourceName{flex:none;max-width:38%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.dnv-sourceUrl{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:11px;color:var(--dsw-alias-label-tertiary);font-family:var(--dsw-alias-font-mono,ui-monospace,monospace)}
+.dnv-sourceSearch{display:flex;gap:8px;margin:14px 0 8px}
+.dnv-resultGroup{display:flex;flex-direction:column;gap:2px;margin-bottom:12px}
+.dnv-resultGroupHead{font-size:12px;font-weight:600;color:var(--dsw-alias-label-secondary);padding:4px 0}
+.dnv-result{display:flex;align-items:flex-start;gap:10px;padding:5px 0;border-bottom:1px solid var(--dsw-alias-border-l1)}
+.dnv-resultInfo{flex:1;min-width:0;display:flex;flex-direction:column;gap:1px}
+.dnv-resultTitle{font-size:13px;color:var(--dsw-alias-label-primary)}
+.dnv-resultMeta{font-size:11.5px;color:var(--dsw-alias-label-tertiary)}
+.dnv-resultIntro{font-size:11.5px;line-height:1.5;color:var(--dsw-alias-label-secondary);display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden}
+.dnv-status.dnv-err{color:var(--dsw-alias-label-error,var(--dsw-alias-label-primary))}
 @media (prefers-reduced-motion: reduce){
   .dnv-root *{transition:none !important;animation:none !important}
 }
@@ -1788,7 +1920,7 @@ window.__ModuleLoader__.load({
 
     /* --------------------------------------------------------------- shelf -- */
 
-    function BookCard({ book, t, onOpen, onDelete, onRename, onReveal, busy }) {
+    function BookCard({ book, t, onOpen, onDelete, onRename, onReveal, onCategory, busy }) {
       const [editing, setEditing] = React.useState(false)
       const [draft, setDraft] = React.useState('')
       const progress = book.progress ?? null
@@ -1854,6 +1986,22 @@ window.__ModuleLoader__.load({
           h('span', null, `${formatCount(book.chars)} ${t('chars')}`),
           book.encoding ? h('span', { className: 'dnv-tag' }, book.encoding) : null,
           percent > 0 ? h('span', { className: 'dnv-tag' }, `${percent}%`) : null,
+          h(
+            'select',
+            {
+              className: 'dnv-input dnv-categorySelect',
+              value: book.category ?? '',
+              title: t('category'),
+              'aria-label': t('category'),
+              onChange: (event) => {
+                if (typeof onCategory === 'function') onCategory(book, event.target.value)
+              },
+            },
+            [
+              h('option', { key: '', value: '' }, t('category')),
+              ...BOOK_CATEGORIES.map((name) => h('option', { key: name, value: name }, name)),
+            ],
+          ),
         ),
         h(
           'div',
@@ -1894,7 +2042,7 @@ window.__ModuleLoader__.load({
       )
     }
 
-    function Shelf({ t, state, onUpload, onOpen, onDelete, onRename, onReveal, onRevealDir, onRefresh, onInlineMode, busyBookId }) {
+    function Shelf({ t, state, onUpload, onOpen, onDelete, onRename, onReveal, onRevealDir, onRefresh, onInlineMode, onSources, onCategory, busyBookId }) {
       const [dragDepth, setDragDepth] = React.useState(0)
       const inputRef = React.useRef(null)
 
@@ -1947,8 +2095,9 @@ window.__ModuleLoader__.load({
               'aria-pressed': inlineMode ? 'true' : 'false',
               onClick: () => onInlineMode(!inlineMode),
             },
-            `${inlineMode ? '◉' : '○'} ${t('inlineMode')}`,
-          ),
+              `${inlineMode ? '◉' : '○'} ${t('inlineMode')}`,
+            ),
+            h('button', { type: 'button', className: 'dnv-btn dnv-btn-ghost dnv-sourcesBtn', onClick: onSources }, `⛁ ${t('sources')}`),
           state.busy === 'upload' || state.busy === 'parse'
             ? h(
                 'span',
@@ -2020,6 +2169,7 @@ window.__ModuleLoader__.load({
                       onDelete,
                       onRename,
                       onReveal,
+                      onCategory,
                     }),
                   ),
                 ),
@@ -2065,6 +2215,14 @@ window.__ModuleLoader__.load({
       const [editToc, setEditToc] = React.useState(false)
       /** `{index, title}` while one chapter title is being typed. */
       const [editing, setEditing] = React.useState(null)
+      /* Read-aloud (Edge TTS). `ttsRun` is a generation token: bumping it
+         cancels the chunks still being fetched/played for the old chapter. */
+      const [ttsVoices, setTtsVoices] = React.useState([])
+      const [ttsState, setTtsState] = React.useState('idle')
+      const [ttsChosen, setTtsChosen] = React.useState(null)
+      const [ttsError, setTtsError] = React.useState('')
+      const ttsRun = React.useRef(0)
+      const audioRef = React.useRef(null)
       const marks = Array.isArray(book?.bookmarks) ? book.bookmarks : []
       const bodyRef = React.useRef(null)
       const rootRef = React.useRef(null)
@@ -2179,6 +2337,112 @@ window.__ModuleLoader__.load({
         const end = index + 1 < total ? Math.max(start, laid[index + 1].start) : text.length
         return text.slice(start, end).replace(/\s+$/, '')
       }, [text, laid, index, total, current.bodyStart, current.start])
+
+      /* -------------------------------------------------------------- listen -- */
+
+      React.useEffect(() => {
+        let cancelled = false
+        fetchJson('tts/voices')
+          .then((result) => {
+            if (!cancelled && result.ok && result.body?.ok && Array.isArray(result.body.voices)) {
+              setTtsVoices(result.body.voices)
+            }
+          })
+          .catch(() => {})
+        return () => {
+          cancelled = true
+        }
+      }, [])
+
+      const stopTts = React.useCallback(() => {
+        ttsRun.current += 1
+        const audio = audioRef.current
+        if (audio) {
+          try {
+            audio.pause()
+          } catch {
+            /* the element may already be gone */
+          }
+          audioRef.current = null
+        }
+        setTtsState('idle')
+      }, [])
+
+      // New chapter → old audio is stale. Also runs on unmount.
+      React.useEffect(() => () => stopTts(), [index, stopTts])
+
+      const startTts = async () => {
+        if (ttsState !== 'idle') {
+          stopTts()
+          return
+        }
+        const pieces = splitSpeech(chapterText)
+        if (!pieces.length) return
+        const run = ++ttsRun.current
+        setTtsError('')
+        setTtsState('loading')
+        const chosen = pickVoiceFor({
+          category: book?.category ?? '',
+          explicit: prefs?.ttsVoice && prefs.ttsVoice !== 'auto' ? prefs.ttsVoice : '',
+          voices: ttsVoices,
+          text: chapterText.slice(0, 4000),
+        })
+        setTtsChosen(chosen)
+        try {
+          for (const piece of pieces) {
+            if (run !== ttsRun.current) return
+            const response = await fetch(apiPath('tts'), {
+              method: 'POST',
+              headers: { 'content-type': 'application/json' },
+              body: JSON.stringify({
+                text: piece,
+                voice: chosen?.voice ?? 'zh-CN-XiaoxiaoNeural',
+                rate: '+0%',
+                pitch: '+0Hz',
+              }),
+            })
+            if (!response.ok) {
+              let message = t('ttsFailed')
+              try {
+                const body = await response.json()
+                if (body?.message) message = body.message
+              } catch {
+                /* non-JSON failure body */
+              }
+              throw new Error(message)
+            }
+            const blob = await response.blob()
+            if (run !== ttsRun.current) return
+            const url = URL.createObjectURL(blob)
+            await new Promise((resolve, reject) => {
+              const audio = new Audio(url)
+              audioRef.current = audio
+              audio.onended = () => {
+                URL.revokeObjectURL(url)
+                resolve()
+              }
+              audio.onerror = () => {
+                URL.revokeObjectURL(url)
+                reject(new Error(t('ttsFailed')))
+              }
+              const played = audio.play()
+              if (played && typeof played.then === 'function') {
+                played.then(() => {
+                  if (run === ttsRun.current) setTtsState('playing')
+                }).catch(reject)
+              } else if (run === ttsRun.current) {
+                setTtsState('playing')
+              }
+            })
+          }
+          if (run === ttsRun.current) setTtsState('idle')
+        } catch (failure) {
+          if (run === ttsRun.current) {
+            setTtsState('idle')
+            setTtsError(failure instanceof Error ? failure.message : String(failure))
+          }
+        }
+      }
 
       /* ---------------------------------------------------- marks and edits -- */
 
@@ -2502,6 +2766,32 @@ window.__ModuleLoader__.load({
             marks.length ? `⚑ ${marks.length}` : '⚑',
           ),
           h('button', { type: 'button', className: 'dnv-btn', onClick: () => setTocOpen((open) => !open) }, tocOpen ? t('closeToc') : t('toc')),
+          h(
+            'select',
+            {
+              className: 'dnv-input dnv-voiceSelect',
+              title: t('ttsHint'),
+              value: prefs?.ttsVoice ?? 'auto',
+              onChange: (event) => {
+                if (typeof onPrefsChange === 'function') onPrefsChange({ ttsVoice: event.target.value })
+              },
+            },
+            [
+              h('option', { key: 'auto', value: 'auto' }, t('ttsVoiceAuto')),
+              ...ttsVoices.map((voice) => h('option', { key: voice.id, value: voice.id }, `${voice.name} · ${voice.style}`)),
+            ],
+          ),
+          h(
+            'button',
+            {
+              type: 'button',
+              className: 'dnv-btn dnv-ttsBtn',
+              disabled: loading || !!error || !chapterText,
+              title: t('ttsHint'),
+              onClick: startTts,
+            },
+            ttsState === 'idle' ? `♪ ${t('tts')}` : `■ ${t('ttsStop')}`,
+          ),
         ),
         marksOpen
           ? h(
@@ -2616,7 +2906,13 @@ window.__ModuleLoader__.load({
           { className: 'dnv-readerFoot' },
           h('button', { type: 'button', className: 'dnv-btn', disabled: index <= 0, onClick: () => go(-1), title: t('firstChapter') }, `← ${t('prev')}`),
           h('button', { type: 'button', className: 'dnv-btn', disabled: index >= total - 1, onClick: () => go(1), title: t('lastChapter') }, `${t('next')} →`),
-          h('span', { className: 'dnv-footHint' }, t('readerHint')),
+          ttsError
+            ? h('span', { className: 'dnv-footHint dnv-err' }, `${t('ttsFailed')}: ${ttsError}`)
+            : ttsState === 'loading'
+              ? h('span', { className: 'dnv-footHint' }, t('ttsLoading'))
+              : ttsState === 'playing' && ttsChosen
+                ? h('span', { className: 'dnv-footHint' }, fill(t('ttsReading'), { name: ttsChosen.name, style: ttsChosen.style }))
+                : h('span', { className: 'dnv-footHint' }, t('readerHint')),
         ),
         // Thin book-level progress strip pinned to the bottom edge.
         h(
@@ -2628,6 +2924,249 @@ window.__ModuleLoader__.load({
     }
 
     /* --------------------------------------------------------------- panel -- */
+
+    /**
+     * Book sources: import Legado JSON, enable/disable entries, search them
+     * and import a found book. All network calls stay on the Host (see
+     * lib/sources.mjs); this view only renders results.
+     */
+    function SourcesPanel({ t, onBack }) {
+      const [state, setState] = React.useState({ loading: true, sources: [], error: null, notice: null })
+      const [text, setText] = React.useState('')
+      const [query, setQuery] = React.useState('')
+      const [searching, setSearching] = React.useState(false)
+      const [groups, setGroups] = React.useState(null)
+      const [searchErrors, setSearchErrors] = React.useState([])
+      const [importing, setImporting] = React.useState(null)
+      const fileRef = React.useRef(null)
+
+      const load = React.useCallback(async () => {
+        setState((old) => ({ ...old, loading: true }))
+        const result = await fetchJson('sources')
+        if (result.ok && result.body?.ok) {
+          setState({ loading: false, sources: result.body.sources ?? [], error: null, notice: null })
+        } else {
+          setState((old) => ({ ...old, loading: false, error: errorText(result) }))
+        }
+      }, [])
+
+      React.useEffect(() => {
+        load()
+      }, [load])
+
+      const importSources = async (payload) => {
+        setState((old) => ({ ...old, error: null, notice: null }))
+        try {
+          const result = await fetchJson('sources/import', {
+            method: 'POST',
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({ payload }),
+          })
+          if (!result.ok || !result.body?.ok) throw new Error(errorText(result))
+          setState((old) => ({
+            ...old,
+            notice: fill(t('sourcesImportOk'), { added: result.body.added, updated: result.body.updated }),
+          }))
+          setText('')
+          await load()
+        } catch (error) {
+          setState((old) => ({ ...old, error: `${t('sourcesImportFail')}: ${error instanceof Error ? error.message : String(error)}` }))
+        }
+      }
+
+      const onFile = async (event) => {
+        const file = event.target.files?.[0]
+        event.target.value = ''
+        if (!file) return
+        try {
+          await importSources(await file.text())
+        } catch (error) {
+          setState((old) => ({ ...old, error: error instanceof Error ? error.message : String(error) }))
+        }
+      }
+
+      const toggle = async (source) => {
+        try {
+          const result = await fetchJson(`sources/${source.id}`, {
+            method: 'PATCH',
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({ enabled: source.enabled === false }),
+          })
+          if (!result.ok || !result.body?.ok) throw new Error(errorText(result))
+          await load()
+        } catch (error) {
+          setState((old) => ({ ...old, error: error instanceof Error ? error.message : String(error) }))
+        }
+      }
+
+      const remove = async (source) => {
+        try {
+          const result = await fetchJson(`sources/${source.id}`, { method: 'DELETE' })
+          if (!result.ok || !result.body?.ok) throw new Error(errorText(result))
+          await load()
+        } catch (error) {
+          setState((old) => ({ ...old, error: error instanceof Error ? error.message : String(error) }))
+        }
+      }
+
+      const search = async () => {
+        const word = query.trim()
+        if (!word) return
+        setSearching(true)
+        setGroups(null)
+        setSearchErrors([])
+        try {
+          const result = await fetchJson(`sources/search?q=${encodeURIComponent(word)}`)
+          if (!result.ok || !result.body?.ok) throw new Error(errorText(result))
+          setGroups(result.body.groups ?? [])
+          setSearchErrors(result.body.errors ?? [])
+        } catch (error) {
+          setGroups(null)
+          setState((old) => ({ ...old, error: error instanceof Error ? error.message : String(error) }))
+        } finally {
+          setSearching(false)
+        }
+      }
+
+      const importBook = async (sourceId, item) => {
+        const key = `${sourceId}|${item.bookUrl}`
+        if (importing !== null) return
+        setImporting(key)
+        setState((old) => ({ ...old, error: null, notice: `正在导入《${item.name}》…` }))
+        try {
+          const result = await fetchJson('sources/import-book', {
+            method: 'POST',
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({ sourceId, bookUrl: item.bookUrl }),
+          })
+          if (!result.ok || !result.body?.ok) throw new Error(errorText(result))
+          setState((old) => ({
+            ...old,
+            notice: fill(t('sourcesImported'), { title: result.body.book?.title ?? item.name, category: result.body.category ?? '' }),
+          }))
+        } catch (error) {
+          setState((old) => ({ ...old, error: error instanceof Error ? error.message : String(error) }))
+        } finally {
+          setImporting(null)
+        }
+      }
+
+      return h(
+        'div',
+        { className: 'dnv-root' },
+        h(
+          'header',
+          { className: 'dnv-head' },
+          h('button', { type: 'button', className: 'dnv-btn dnv-btn-ghost', onClick: onBack }, `← ${t('sourcesBack')}`),
+          h('span', { className: 'dnv-title' }, t('sourcesTitle')),
+          h('span', { className: 'dnv-sub' }, fill(t('sourcesCount'), { n: state.sources.length })),
+        ),
+        h(
+          'div',
+          { className: 'dnv-body' },
+          state.error ? h('div', { className: 'dnv-status dnv-err' }, state.error) : null,
+          state.notice ? h('div', { className: 'dnv-status dnv-ok' }, state.notice) : null,
+          h(
+            'div',
+            { className: 'dnv-sourceBox' },
+            h('textarea', {
+              className: 'dnv-input dnv-sourceTextarea',
+              value: text,
+              placeholder: t('sourcesPlaceholder'),
+              onChange: (event) => setText(event.target.value),
+            }),
+            h(
+              'div',
+              { className: 'dnv-sourceActions' },
+              h('button', { type: 'button', className: 'dnv-btn', onClick: () => importSources(text) }, t('sourcesImport')),
+              h('button', { type: 'button', className: 'dnv-btn dnv-btn-ghost', onClick: () => fileRef.current?.click() }, t('sourcesImportFile')),
+              h('input', {
+                type: 'file',
+                accept: '.json,.txt,application/json',
+                style: { display: 'none' },
+                ref: fileRef,
+                onChange: onFile,
+              }),
+              h('span', { className: 'dnv-footHint' }, t('sourcesHint')),
+            ),
+          ),
+          h(
+            'div',
+            { className: 'dnv-sourceList' },
+            state.loading && !state.sources.length
+              ? h('div', { className: 'dnv-status' }, t('loading'))
+              : state.sources.length === 0
+                ? h('div', { className: 'dnv-status' }, t('sourcesNone'))
+                : state.sources.map((source) =>
+                    h(
+                      'div',
+                      { key: source.id, className: 'dnv-sourceRow' },
+                      h('input', {
+                        type: 'checkbox',
+                        checked: source.enabled !== false,
+                        title: t('sourcesEnable'),
+                        onChange: () => toggle(source),
+                      }),
+                      h('span', { className: 'dnv-sourceName', title: source.url }, source.name),
+                      h('span', { className: 'dnv-sourceUrl' }, source.url),
+                      h('button', { type: 'button', className: 'dnv-btn dnv-btn-ghost', onClick: () => remove(source) }, t('sourcesDelete')),
+                    ),
+                  ),
+          ),
+          h(
+            'div',
+            { className: 'dnv-sourceSearch' },
+            h('input', {
+              className: 'dnv-input',
+              value: query,
+              placeholder: t('sourcesSearchPlaceholder'),
+              onChange: (event) => setQuery(event.target.value),
+              onKeyDown: (event) => {
+                if (event.key === 'Enter') search()
+              },
+            }),
+            h('button', { type: 'button', className: 'dnv-btn', disabled: searching, onClick: search }, searching ? t('sourcesSearching') : t('sourcesSearch')),
+          ),
+          searchErrors.length
+            ? h('div', { className: 'dnv-status dnv-err' }, fill(t('sourcesErrors'), { n: searchErrors.length }))
+            : null,
+          groups !== null
+            ? groups.length === 0
+              ? h('div', { className: 'dnv-status' }, t('sourcesNoResult'))
+              : groups.map((group) =>
+                  h(
+                    'div',
+                    { key: group.sourceId, className: 'dnv-resultGroup' },
+                    h('div', { className: 'dnv-resultGroupHead' }, `${group.sourceName} · ${group.results.length}`),
+                    group.results.map((item) =>
+                      h(
+                        'div',
+                        { key: `${group.sourceId}|${item.bookUrl}`, className: 'dnv-result' },
+                        h(
+                          'div',
+                          { className: 'dnv-resultInfo' },
+                          h('span', { className: 'dnv-resultTitle' }, item.name),
+                          h('span', { className: 'dnv-resultMeta' }, [item.author, item.kind].filter(Boolean).join(' · ')),
+                          item.intro ? h('div', { className: 'dnv-resultIntro' }, item.intro) : null,
+                        ),
+                        h(
+                          'button',
+                          {
+                            type: 'button',
+                            className: 'dnv-btn',
+                            disabled: importing !== null,
+                            onClick: () => importBook(group.sourceId, item),
+                          },
+                          importing === `${group.sourceId}|${item.bookUrl}` ? t('sourcesImporting') : t('sourcesImportBook'),
+                        ),
+                      ),
+                    ),
+                  ),
+                )
+            : null,
+        ),
+      )
+    }
 
     function NovelsPanel(props) {
       const t = props.t ?? ((key) => key)
@@ -2905,6 +3444,20 @@ window.__ModuleLoader__.load({
         )
       }
 
+      const setCategory = async (book, category) => {
+        try {
+          const result = await fetchJson(`books/${book.id}`, {
+            method: 'PATCH',
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({ category }),
+          })
+          if (!result.ok || !result.body?.ok) throw new Error(errorText(result))
+          applyBook(result.body.book)
+        } catch (error) {
+          setLibrary((state) => ({ ...state, error: error instanceof Error ? error.message : String(error) }))
+        }
+      }
+
       const addBookmark = React.useCallback(
         async (bookId, mark) => {
           try {
@@ -2995,6 +3548,16 @@ window.__ModuleLoader__.load({
         })
       }
 
+      if (view.name === 'sources') {
+        return h(SourcesPanel, {
+          t,
+          onBack: () => {
+            setView({ name: 'shelf' })
+            loadLibrary()
+          },
+        })
+      }
+
       return h(Shelf, {
         t,
         state: { ...library, ...(library.notice ? { notice: library.notice } : {}) },
@@ -3006,6 +3569,8 @@ window.__ModuleLoader__.load({
         onRevealDir: revealStorage,
         onRefresh: () => loadLibrary(),
         onInlineMode: (next) => changePrefs({ inlineMode: next }),
+        onSources: () => setView({ name: 'sources' }),
+        onCategory: setCategory,
         busyBookId,
       })
     }
@@ -3044,6 +3609,9 @@ window.__ModuleLoader__.load({
         stepLines,
         inlineLineBox,
         inlineParagraphStyle,
+        pickVoiceFor,
+        splitSpeech,
+        BOOK_CATEGORIES,
         css: CSS,
       },
       apply(ctx) {
