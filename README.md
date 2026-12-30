@@ -9,7 +9,7 @@ reading font.
 
 <img width="900" alt="Novel shelf inside DeepSeek Harness" src="docs/shelf.jpg">
 
-Status: **0.6.0** — upload (`.txt` and `.epub`), shelf, reader, progress restore, rename, delete,
+Status: **0.7.0** — upload (`.txt` and `.epub`), shelf, reader, progress restore, rename, delete,
 reader prefs (font size, line height, page width, inline line count), upload
 progress, long-book
 table-of-contents grouping, empty/error/loading states, **show or open the folder
@@ -101,20 +101,30 @@ Features:
   panel. Paste or import Legado `bookSource` JSON (`bookSourceName` /
   `bookSourceUrl` required; the declarative subset `searchUrl`, `ruleSearch`,
   `ruleBookInfo`, `ruleToc`, `ruleContent` is read; fields using `@js` are not
-  executed), up to 200 per import. A search queries at most 12 enabled sources
-  concurrently and groups the hits by source; 导入 fetches the chapters through
-  the Host and turns them into a normal shelf book (failed chapters are skipped
-  and counted). Sources live in `sources.json`.
+  executed) without a count limit; imported sources are enabled by default and
+  the source list is paged at 20 per page. The 书源发现 (Discover) tab holds the
+  cross-source search: a query streams results from up to 24 enabled sources at
+  once, showing each source as soon as it answers. Titles that exactly equal
+  the keyword are listed first under 精确匹配, with the remaining fuzzy matches
+  below under 模糊匹配 (still grouped by source). Results are cached per keyword
+  under `<data dir>/cache/search/` (not exposed in the UI) for 7 days, so
+  repeating a search shows the cached rows immediately and refreshes in the
+  background; clicking 导入 during a search pauses the remaining sources and
+  resumes them after the import. 导入 fetches the chapters through the Host and
+  turns them into a normal shelf book (failed chapters are skipped and counted).
+  Sources live in `sources.json`.
 - **Auto classification**: every book has a `category` (玄幻 / 仙侠 / 都市 / 言情 /
   科幻 / 悬疑 / 历史 / 武侠 / 游戏 / 其他). A deterministic offline keyword score
   over title and author classifies new and imported books; the category select on
   each shelf card corrects it by hand, and `POST /books/{id}/classify` rescores
   from title, author, intro, kind and tags.
-- **Read-aloud (Edge TTS)**: the reader toolbar has a voice select (17 Chinese
-  voices plus auto) and a ♪ 听书 button. The chapter is split at sentence
-  boundaries into ≤900-character pieces, the Host synthesises each piece to MP3
-  through Edge online speech, and the browser plays them in order; a second
-  click (■) stops, and changing chapter stops too. Auto picks a voice by genre
+- **Read-aloud (Edge TTS)**: no personal token or API key is required, and
+  listening does not use your DeepSeek token quota. Read-aloud needs an internet
+  connection: the plugin sends passages to Microsoft's Edge speech service to
+  generate audio. If playback is interrupted, select **Reconnect** in the
+  floating player to resume from the start of the current sentence. If the
+  first attempt fails, wait a few seconds and try again a few times.
+  The reader toolbar offers 17 Chinese voices and an automatic mode. Auto picks a voice by genre
   (玄幻→云希, 武侠→云健, 悬疑→云泽, 言情→晓晓, …), then by punctuation density when
   the genre is unknown, and finally falls back to 晓晓; a manual choice is kept
   in `prefs.ttsVoice`. `POST /tts` needs a network and reports the voice it
@@ -252,10 +262,11 @@ service itself.
 | PUT | `/books/{id}/chapters` | replace the chapter map (`{chapters: [{title, start}]}`) |
 | PATCH | `/prefs` | `{fontSize, lineHeight, measure, fontFamily, inlineLines, inlineMode, ttsVoice}` |
 | GET | `/sources` | book source list |
-| POST | `/sources/import` | `{payload: [...bookSource]}` → import sources (≤200) |
+| POST | `/sources/import` | `{payload: [...bookSource]}` → import all sources without a count limit (enabled by default) |
 | PATCH | `/sources/{id}` | `{enabled}` → enable / disable |
 | DELETE | `/sources/{id}` | remove a source |
-| GET | `/sources/search?q=` | search up to 12 enabled sources → `{groups, errors}` |
+| GET | `/sources/search?q=&page=` | search enabled sources in pages of 12 (`page` from 1) → `{page, pages, total, pageSize, groups, errors}` |
+| GET | `/sources/search/stream?q=&refresh=` | NDJSON streaming search over enabled sources (up to 24 at once); events are `meta` / `group` / `error` / `done`; cached groups are sent first unless `refresh=0` (which only searches sources without a cache entry) |
 | POST | `/sources/import-book` | `{sourceId, bookUrl}` → fetch chapters and create a book |
 | POST | `/books/{id}/classify` | `{title?, author?, intro?, kind?, tags?}` → reclassify |
 | GET | `/tts/voices` | voice list (with `genres`) |
@@ -362,6 +373,52 @@ These cannot be automated from here (the sandbox cannot start a browser):
 
 Every release is summarised here; the README is part of the change, not an
 afterthought.
+
+**0.7.0**
+
+- **Reconnect interrupted read-aloud from the selected sentence.** The floating player keeps the current sentence on interruption and offers Reconnect. Previous/Next stay within the chapter and only select a sentence while paused or disconnected. The reader and floating player share the same playback state.
+- **Read-aloud remembers the sentence where you stopped.** The spoken sentence's character offset is saved as reading progress: pressing 朗读 again continues from that sentence, and leaving the reader or reopening the book resumes from the last spoken position. Manual scrolling still records the scroll position.
+- **Recover from Edge read-aloud close code 1007.** A rejected non-default voice is retried with Xiaoxiao; a successful fallback is remembered for ten minutes. Invalid speech parameters are normalized before sending.
+- **Online imports show chapter progress and report failures.** Discover streams
+  progress during downloads and keeps the outcome when search resumes. Chapters
+  download four at a time with no chapter cap, a timeout covering each page body,
+  and a three-minute timeout only when no new chapter text is downloaded.
+  Re-import the same source result to append chapters after the old 500-chapter
+  cap. The original book is left unchanged if the existing chapter list no
+  longer matches the source or an appended chapter fails to download.
+- **Streaming source search, exact matches first, and a local search cache.** The
+  书源发现 search now uses `GET /sources/search/stream` (NDJSON): up to 24 enabled
+  sources are searched concurrently and each group is shown as soon as it
+  answers instead of waiting page by page. Titles that exactly equal the keyword
+  (ignoring surrounding whitespace, case and full/half width differences) are
+  listed first under 精确匹配, with the rest below under 模糊匹配, both grouped by
+  source. Clicking 导入 during a search aborts the unfinished sources and resumes
+  them from the cache after the import. Every search caches its results per
+  keyword under `<data dir>/cache/search/` (not shown in the UI); entries expire
+  after 7 days, and expired or broken files are pruned at startup and on each
+  search. Repeating a search shows cached rows first and refreshes in the
+  background.
+- **Paged source manager; cross-source search moves to Discover.** The 书源 tab
+  lists sources 20 per page with Previous / Next and a page indicator (hidden
+  when there is only one page). The search box, grouped results, import button,
+  search progress and empty message moved from 书源 to 书源发现; searching still
+  walks all enabled sources 12 per page on the API and merges the results.
+  Starting a search clears the previous category result, and browsing a category
+  clears the previous search result.
+- **Book-source search works again and reports empty results.** The shared API
+  helper kept only `pathname`, dropping the `?q=` query, so a search reached the
+  Host without a keyword and was rejected; the error message was rendered at the
+  top of the panel, away from the search box. Query strings are now preserved,
+  so matches come back as before. When every successful source returns zero hits,
+  the panel now shows “没有搜到“关键词”的结果，可以换个关键词再试” (and the
+  English equivalent) instead of a list of empty `source · 0` groups; sources
+  that only failed keep the separate failure notice.
+- **Unlimited source import, enabled by default, and paged search.** Imports are
+  no longer capped at 200 (JSON parsing no longer silently truncates at 500
+  entries, and saving no longer truncates at 200), and imported sources start
+  enabled. The search API handles 12 enabled sources per page (`page`, returning
+  `page`/`pages`/`total`/`pageSize`); the panel walks page by page, merges all
+  results and shows how many sources have been searched so far.
 
 **0.6.0**
 

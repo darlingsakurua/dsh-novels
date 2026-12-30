@@ -31,6 +31,8 @@ window.__ModuleLoader__.load({
     /** Above this many chapters the table of contents collapses into groups. */
     const TOC_GROUP_THRESHOLD = 300
     const TOC_GROUP_SIZE = 100
+    /** Sources listed per page in the source manager. */
+    const SOURCE_PAGE_SIZE = 20
     /** Readable measure (the text column) bounds, in CSS pixels. */
     const MIN_MEASURE = 480
     const MAX_MEASURE = 1200
@@ -333,6 +335,41 @@ window.__ModuleLoader__.load({
       return pieces.filter(Boolean)
     }
 
+    /**
+     * Same pieces as `splitSpeech`, each tagged with where it starts in the
+     * original text. Read-aloud progress is stored as a character offset, so
+     * the engine has to know where the spoken sentence lives in the chapter.
+     */
+    function speechPieces(text, limit = 160) {
+      const raw = String(text ?? '')
+      const pieces = splitSpeech(raw, limit)
+      if (!pieces.length) return []
+      let body = ''
+      const origin = []
+      let space = -1
+      for (let at = 0; at < raw.length; at += 1) {
+        const ch = raw[at]
+        if (/\s/.test(ch)) {
+          if (body.length && space < 0) space = at
+          continue
+        }
+        if (space >= 0) {
+          body += ' '
+          origin.push(space)
+          space = -1
+        }
+        body += ch
+        origin.push(at)
+      }
+      let cursor = 0
+      return pieces.map((piece) => {
+        const found = body.indexOf(piece, cursor)
+        if (found < 0) return { text: piece, offset: origin[cursor] ?? raw.length }
+        cursor = found + piece.length
+        return { text: piece, offset: origin[found] ?? 0 }
+      })
+    }
+
     /** Bounds for the draggable read-aloud card: inside the viewport and below the caption strip. */
     function clampFloatPosition(x, y, width, height, viewportWidth, viewportHeight, margin = 8, topInset = 0) {
       const maxX = Math.max(margin, Math.round(viewportWidth - width - margin))
@@ -458,12 +495,22 @@ window.__ModuleLoader__.load({
       sourcesSearchPlaceholder: '输入书名或作者，在所有书源中搜索',
       sourcesSearch: '搜索',
       sourcesSearching: '正在搜索…',
-      sourcesNoResult: '没有搜到结果',
+      sourcesSearchProgress: '已搜索 {done}/{total} 个书源…',
+      sourcesExact: '精确匹配',
+      sourcesFuzzy: '模糊匹配',
+      sourcesNoResult: '没有搜到“{q}”的结果，可以换个关键词再试',
       sourcesImportBook: '导入本书',
+      sourcesImportPreparing: '正在读取《{title}》的目录…',
       sourcesImporting: '正在导入 {done}/{total} 章…',
       sourcesImported: '已导入《{title}》· {category}',
+      sourcesAppended: '已为《{title}》补齐 {n} 章',
+      sourcesImportPartial: '（{n} 章未能下载）',
+      sourcesImportInterrupted: '导入未返回结果，请先检查书架，再重试或换一个书源。',
       sourcesErrors: '有 {n} 个书源搜索失败',
       sourcesAlready: '该书已在导入中或导入完成',
+      pagerPrev: '上一页',
+      pagerNext: '下一页',
+      pagerInfo: '第 {page} / {pages} 页',
       tabShelf: '书架',
       tabExplore: '书源发现',
       tabSources: '书源',
@@ -504,6 +551,10 @@ window.__ModuleLoader__.load({
       ttsPause: '暂停',
       ttsResume: '继续',
       ttsPaused: '已暂停',
+      ttsInterrupted: '朗读已中断，请重连',
+      ttsReconnect: '重连',
+      ttsPrevious: '上一句',
+      ttsNext: '下一句',
       ttsSpeaking: '正在朗读',
       ttsFloat: '朗读浮窗',
       ttsDragHint: '按住顶栏拖动',
@@ -605,12 +656,22 @@ window.__ModuleLoader__.load({
       sourcesSearchPlaceholder: 'Type a title or author to search all sources',
       sourcesSearch: 'Search',
       sourcesSearching: 'Searching…',
-      sourcesNoResult: 'Nothing found',
+      sourcesSearchProgress: 'Searched {done}/{total} sources…',
+      sourcesExact: 'Exact matches',
+      sourcesFuzzy: 'Similar results',
+      sourcesNoResult: 'No results for “{q}” — try another keyword',
       sourcesImportBook: 'Import book',
+      sourcesImportPreparing: 'Loading the chapter list for “{title}”…',
       sourcesImporting: 'Importing {done}/{total} chapters…',
       sourcesImported: 'Imported “{title}” · {category}',
+      sourcesAppended: 'Added {n} missing chapters to “{title}”',
+      sourcesImportPartial: ' ({n} chapters could not be downloaded)',
+      sourcesImportInterrupted: 'Import did not return a result. Check your shelf before retrying or switching sources.',
       sourcesErrors: '{n} sources failed to search',
       sourcesAlready: 'This book is already importing or imported',
+      pagerPrev: 'Previous',
+      pagerNext: 'Next',
+      pagerInfo: 'Page {page} / {pages}',
       tabShelf: 'Shelf',
       tabExplore: 'Discover',
       tabSources: 'Sources',
@@ -651,6 +712,10 @@ window.__ModuleLoader__.load({
       ttsPause: 'Pause',
       ttsResume: 'Resume',
       ttsPaused: 'Paused',
+      ttsInterrupted: 'Playback interrupted. Reconnect to continue.',
+      ttsReconnect: 'Reconnect',
+      ttsPrevious: 'Previous sentence',
+      ttsNext: 'Next sentence',
       ttsSpeaking: 'Reading aloud',
       ttsFloat: 'Read-aloud window',
       ttsDragHint: 'Drag the top bar to move',
@@ -1209,7 +1274,8 @@ window.__ModuleLoader__.load({
     /* ----------------------------------------------------------------- API -- */
 
     function apiPath(suffix) {
-      return new URL(`${API_BASE}/${suffix}`, document.baseURI).pathname
+      const url = new URL(`${API_BASE}/${suffix}`, document.baseURI)
+      return `${url.pathname}${url.search}`
     }
 
     async function fetchJson(suffix, init) {
@@ -1226,6 +1292,34 @@ window.__ModuleLoader__.load({
         body = null
       }
       return { status: response.status, ok: response.ok, body }
+    }
+
+    async function readNdjson(response, onEvent, unavailable) {
+      if (!response.ok) {
+        const body = await response.json().catch(() => null)
+        throw new Error(errorText({ status: response.status, body }))
+      }
+      if (!response.body?.getReader) throw new Error(unavailable)
+      const reader = response.body.getReader()
+      const decoder = new TextDecoder()
+      let buffer = ''
+      try {
+        for (;;) {
+          const chunk = await reader.read()
+          if (chunk.done) break
+          buffer += decoder.decode(chunk.value, { stream: true })
+          let newline
+          while ((newline = buffer.indexOf('\n')) !== -1) {
+            const line = buffer.slice(0, newline).trim()
+            buffer = buffer.slice(newline + 1)
+            if (line) onEvent(JSON.parse(line))
+          }
+        }
+        buffer += decoder.decode()
+        if (buffer.trim()) onEvent(JSON.parse(buffer.trim()))
+      } finally {
+        reader.releaseLock?.()
+      }
     }
 
     async function fetchText(suffix) {
@@ -1719,20 +1813,21 @@ window.__ModuleLoader__.load({
 
       /* Read-aloud is no longer hidden inside the hover-only line group: it
          always stays reachable in the strip, next to the expand button. */
+      const listenLabel = t(tts.canReconnect ? 'ttsReconnect' : tts.state === 'idle' ? 'tts' : 'ttsStop')
       const listenButton = h(
         'button',
         {
           type: 'button',
-          className: tts.state === 'idle' ? 'dnv-inlineListen' : 'dnv-inlineListen dnv-inlineListen-on',
-          title: tts.error ? `${t('ttsFailed')}: ${tts.error}` : tts.state === 'idle' ? t('tts') : t('ttsStop'),
-          'aria-label': tts.state === 'idle' ? t('tts') : t('ttsStop'),
-          'aria-pressed': tts.state === 'idle' ? 'false' : 'true',
+          className: tts.state === 'idle' || tts.state === 'error' ? 'dnv-inlineListen' : 'dnv-inlineListen dnv-inlineListen-on',
+          title: tts.error ? `${listenLabel} · ${tts.error}` : listenLabel,
+          'aria-label': listenLabel,
+          'aria-pressed': tts.state !== 'idle' && tts.state !== 'error' ? 'true' : 'false',
           onClick: (event) => {
             event.stopPropagation()
             tts.toggle()
           },
         },
-        tts.state === 'idle' ? '♪' : '■',
+        tts.canReconnect ? '↻' : tts.state === 'idle' ? '♪' : '■',
       )
 
       const lineButtons = h(
@@ -1855,6 +1950,8 @@ window.__ModuleLoader__.load({
         index: 0,
         count: 0,
         sentence: '',
+        /** Where the current (or first) piece begins in the text passed to `start`. */
+        offset: 0,
         sourceKey: '',
         bookId: '',
         bookTitle: '',
@@ -1864,11 +1961,12 @@ window.__ModuleLoader__.load({
       let run = 0
       let audio = null
       let abortPlayback = null
+      let resumePlayback = null
+      let pauseWatchdog = null
+      let requestRun = null
       let voicesPromise = null
       let cache = new Map()
-      let piecesRef = []
-      let pickedVoice = null
-      let tRef = (key) => key
+      let session = null
 
       const emit = (patch) => {
         snapshot = { ...snapshot, ...patch }
@@ -1901,23 +1999,24 @@ window.__ModuleLoader__.load({
         return new Error(message)
       }
 
-      const requestPiece = (index) => {
+      const requestPiece = (index, part, picked, t, signal) => {
         if (cache.has(index)) return cache.get(index)
-        const piece = piecesRef[index]
-        const runAtRequest = run
         const promise = (async () => {
+          // Leave room for the host's synthesis retries; also bound a stalled HTTP body.
+          const requestSignal = AbortSignal.any([signal, AbortSignal.timeout(75000)])
           const response = await fetch(apiPath('tts'), {
             method: 'POST',
+            signal: requestSignal,
             headers: { 'content-type': 'application/json' },
             body: JSON.stringify({
-              text: piece,
-              voice: pickedVoice?.voice ?? 'zh-CN-XiaoxiaoNeural',
+              text: part.text,
+              voice: picked?.voice ?? 'zh-CN-XiaoxiaoNeural',
               rate: '+0%',
               pitch: '+0Hz',
             }),
           })
-          if (runAtRequest !== run) throw new Error('cancelled')
-          if (!response.ok) throw await failMessage(response, tRef)
+          requestSignal.throwIfAborted()
+          if (!response.ok) throw await failMessage(response, t)
           return response.blob()
         })()
         promise.catch(() => {})
@@ -1928,12 +2027,15 @@ window.__ModuleLoader__.load({
       const releaseAudio = () => {
         const abort = abortPlayback
         abortPlayback = null
+        resumePlayback = null
+        pauseWatchdog = null
         const current = audio
         audio = null
         if (current) {
           try {
             current.onended = null
             current.onerror = null
+            current.ontimeupdate = null
             current.pause()
           } catch {
             /* the element may already be gone */
@@ -1942,17 +2044,23 @@ window.__ModuleLoader__.load({
         if (abort) abort()
       }
 
-      const stop = () => {
+      const cancelRun = () => {
         run += 1
+        requestRun?.abort()
+        requestRun = null
         releaseAudio()
         cache = new Map()
-        piecesRef = []
-        emit({ status: 'idle', error: '', sentence: '', index: 0, count: 0 })
+      }
+
+      const stop = () => {
+        cancelRun()
+        session = null
+        emit({ status: 'idle', error: '', sentence: '', index: 0, count: 0, offset: 0 })
       }
 
       const ensureVoices = () => {
         if (!voicesPromise) {
-          voicesPromise = fetchJson('tts/voices')
+          voicesPromise = fetchJson('tts/voices', { signal: AbortSignal.timeout(10000) })
             .then((result) => {
               if (result.ok && result.body?.ok && Array.isArray(result.body.voices)) {
                 emit({ voices: result.body.voices })
@@ -1961,99 +2069,109 @@ window.__ModuleLoader__.load({
               return []
             })
             .catch(() => [])
+            .then((voices) => {
+              if (!voices.length) voicesPromise = null
+              return voices
+            })
         }
         return voicesPromise
       }
 
-      const togglePause = () => {
-        const current = audio
-        if (snapshot.status === 'playing' && current) {
-          try {
-            current.pause()
-          } catch {
-            /* ignore */
-          }
-          emit({ status: 'paused' })
-        } else if (snapshot.status === 'paused' && current) {
-          emit({ status: 'playing' })
-          try {
-            const played = current.play()
-            if (played && typeof played.catch === 'function') {
-              played.catch((failure) => {
-                if (snapshot.status !== 'idle') {
-                  emit({ status: 'error', error: failure instanceof Error ? failure.message : String(failure) })
-                }
-              })
-            }
-          } catch (failure) {
-            emit({ status: 'error', error: failure instanceof Error ? failure.message : String(failure) })
-          }
-        }
-      }
-
-      const playBlob = (blob) =>
+      const playBlob = (blob, t) =>
         new Promise((resolve, reject) => {
           const url = URL.createObjectURL(blob)
+          let element
+          let timer = null
+          let progress = 0
+          let attempt = 0
           let settled = false
-          let abort = null
+          const clearWatchdog = () => {
+            if (timer !== null) clearTimeout(timer)
+            timer = null
+          }
           const finish = (isError, failure) => {
             if (settled) return
             settled = true
-            if (abortPlayback === abort) abortPlayback = null
+            clearWatchdog()
+            if (abortPlayback === abort) {
+              abortPlayback = null
+              resumePlayback = null
+              pauseWatchdog = null
+            }
+            if (element) {
+              element.onended = null
+              element.onerror = null
+              element.ontimeupdate = null
+            }
             URL.revokeObjectURL(url)
             if (isError) reject(failure)
             else resolve()
           }
-          abort = () => finish(false)
+          const abort = () => finish(false)
           abortPlayback = abort
-          const element = new Audio(url)
-          audio = element
-          const mine = run
-          element.onended = () => {
-            if (audio === element) audio = null
-            finish(false)
+          const watchdog = () => {
+            clearWatchdog()
+            timer = setTimeout(() => {
+              if (Number(element.currentTime) > progress) {
+                progress = Number(element.currentTime)
+                watchdog()
+              } else finish(true, new Error(t('ttsInterrupted')))
+            }, 12000)
           }
-          element.onerror = () => {
-            if (audio === element) audio = null
-            finish(true, new Error(tRef('ttsFailed')))
-          }
-          let started
           try {
-            started = element.play()
+            element = new Audio(url)
           } catch (failure) {
             finish(true, failure)
             return
           }
-          if (started && typeof started.then === 'function') {
-            started
-              .then(() => {
-                if (mine === run && audio === element && snapshot.status !== 'paused') emit({ status: 'playing' })
-              })
-              .catch((failure) => {
-                /* pause() while play() is still pending rejects with AbortError */
-                if (failure?.name === 'AbortError' && snapshot.status === 'paused') return
-                finish(true, failure)
-              })
-          } else if (mine === run && audio === element) {
-            emit({ status: 'playing' })
+          audio = element
+          element.onended = () => {
+            if (audio === element) audio = null
+            finish(false)
           }
+          element.onerror = () => finish(true, new Error(t('ttsInterrupted')))
+          element.ontimeupdate = () => {
+            if (!settled && snapshot.status !== 'paused' && Number(element.currentTime) > progress) {
+              progress = Number(element.currentTime)
+              watchdog()
+            }
+          }
+          pauseWatchdog = () => {
+            attempt += 1
+            clearWatchdog()
+          }
+          resumePlayback = () => {
+            const mine = ++attempt
+            watchdog()
+            try {
+              Promise.resolve(element.play()).then(
+                () => {
+                  if (!settled && mine === attempt) emit({ status: 'playing' })
+                },
+                (failure) => {
+                  if (!settled && mine === attempt) finish(true, failure)
+                },
+              )
+            } catch (failure) {
+              finish(true, failure)
+            }
+          }
+          resumePlayback()
         })
 
-      const start = async ({ text, book, prefs, t, sourceKey = '', chapterTitle = '' }) => {
-        const list = splitSpeech(text)
-        if (!list.length) return
-        run += 1
+      const selectPiece = (parts, index) => ({ index, sentence: parts[index].text, offset: parts[index].offset })
+
+      const playFrom = async (begin) => {
+        const { text, book, prefs, t, sourceKey, chapterTitle, parts } = session
+        cancelRun()
         const mine = run
-        releaseAudio()
-        cache = new Map()
-        piecesRef = list
-        tRef = t
+        requestRun = new AbortController()
+        const { signal } = requestRun
         emit({
+          ...selectPiece(parts, begin),
           status: 'loading',
           error: '',
-          sentence: '',
-          index: 0,
-          count: list.length,
+          count: parts.length,
           sourceKey,
           bookId: book?.id ?? '',
           bookTitle: book?.title ?? '',
@@ -2069,30 +2187,71 @@ window.__ModuleLoader__.load({
             voices,
             text: String(text ?? '').slice(0, 4000),
           })
-          pickedVoice = picked
           emit({ chosen: picked })
-          for (let index = 0; index < list.length; index += 1) {
+          for (let index = begin; index < parts.length; index += 1) {
             if (mine !== run) return
-            emit({ index, sentence: list[index] })
-            const blob = await requestPiece(index)
+            if (index !== begin) emit({ ...selectPiece(parts, index), status: 'loading' })
+            const blob = await requestPiece(index, parts[index], picked, t, signal)
             if (mine !== run) return
             cache.delete(index)
             // Prefetch only the next piece while this one plays.
-            if (index + 1 < list.length) requestPiece(index + 1)
-            await playBlob(blob)
+            if (index + 1 < parts.length) requestPiece(index + 1, parts[index + 1], picked, t, signal)
+            await playBlob(blob, t)
           }
-          if (mine === run) emit({ status: 'idle', sentence: '', index: 0, count: 0 })
+          if (mine === run) stop()
         } catch (failure) {
           if (mine === run) {
+            cancelRun()
             emit({
               status: 'error',
-              error: failure instanceof Error ? failure.message : String(failure),
+              error: failure?.name === 'TimeoutError'
+                ? t('ttsInterrupted')
+                : failure instanceof Error ? failure.message : String(failure),
             })
           }
         }
       }
 
-      return { subscribe, getSnapshot, ensureVoices, start, stop, togglePause }
+      const start = ({ text, book, prefs, t, sourceKey = '', chapterTitle = '', startOffset = 0 }) => {
+        const parts = speechPieces(text)
+        if (!parts.length) return
+        const resumeAt = Number.isFinite(Number(startOffset)) ? Math.max(0, Number(startOffset)) : 0
+        const found = parts.findIndex((part) => part.offset + part.text.length > resumeAt)
+        session = { text, book, prefs, t, sourceKey, chapterTitle, parts }
+        return playFrom(found < 0 ? 0 : found)
+      }
+
+      const reconnect = () => {
+        if (session && snapshot.status === 'error') return playFrom(snapshot.index)
+      }
+
+      const moveSentence = (direction) => {
+        if (!session || snapshot.status === 'idle') return
+        const index = snapshot.index + direction
+        if (index < 0 || index >= session.parts.length) return
+        if (snapshot.status === 'playing' || snapshot.status === 'loading') return playFrom(index)
+        cancelRun()
+        emit(selectPiece(session.parts, index))
+      }
+
+      const togglePause = () => {
+        if (snapshot.status === 'playing' && audio) {
+          pauseWatchdog?.()
+          try {
+            audio.pause()
+          } catch {
+            resumePlayback?.()
+            return
+          }
+          emit({ status: 'paused' })
+        } else if (snapshot.status === 'paused') {
+          if (!resumePlayback) return playFrom(snapshot.index)
+          emit({ status: 'loading' })
+          resumePlayback()
+        }
+      }
+
+      return { subscribe, getSnapshot, ensureVoices, start, stop, togglePause, reconnect, moveSentence }
     }
 
     const readAloudEngine = createReadAloudEngine()
@@ -2101,7 +2260,7 @@ window.__ModuleLoader__.load({
      * View binding of the shared engine. Unmounting a view does not stop the
      * audio; only switching chapters inside the same mounted view does.
      */
-    function useReadAloud({ text, book, prefs, t, sourceKey = '', chapterTitle = '' }) {
+    function useReadAloud({ text, book, prefs, t, sourceKey = '', chapterTitle = '', getStartOffset }) {
       const [snap, setSnap] = React.useState(() => readAloudEngine.getSnapshot())
 
       React.useEffect(() => {
@@ -2123,16 +2282,20 @@ window.__ModuleLoader__.load({
       }, [sourceKey])
 
       const toggle = React.useCallback(() => {
-        if (readAloudEngine.getSnapshot().status !== 'idle') {
+        const current = readAloudEngine.getSnapshot()
+        if (current.status === 'error' && current.sourceKey === sourceKey) return readAloudEngine.reconnect()
+        if (current.status !== 'idle') {
           readAloudEngine.stop()
           return
         }
-        return readAloudEngine.start({ text, book, prefs, t, sourceKey, chapterTitle })
-      }, [text, book, prefs, t, sourceKey, chapterTitle])
+        const startOffset = typeof getStartOffset === 'function' ? getStartOffset() : 0
+        return readAloudEngine.start({ text, book, prefs, t, sourceKey, chapterTitle, startOffset })
+      }, [text, book, prefs, t, sourceKey, chapterTitle, getStartOffset])
 
       return {
         voices: snap.voices,
         state: snap.status,
+        canReconnect: snap.status === 'error' && snap.sourceKey === sourceKey,
         chosen: snap.chosen,
         error: snap.error,
         stop: readAloudEngine.stop,
@@ -2182,13 +2345,13 @@ window.__ModuleLoader__.load({
       }, [])
 
       React.useEffect(() => {
-        if (snap.status === 'idle') setMinimized(false)
+        if (snap.status === 'idle' || snap.status === 'error') setMinimized(false)
       }, [snap.status])
 
       if (snap.status === 'idle') return null
 
-      const width = minimized ? 224 : 320
-      const height = minimized ? 34 : 132
+      const width = minimized ? 250 : 320
+      const height = minimized ? 34 : snap.status === 'error' ? 162 : 132
       const viewportW = typeof window !== 'undefined' && Number(window.innerWidth) > 0 ? Number(window.innerWidth) : 1280
       const viewportH = typeof window !== 'undefined' && Number(window.innerHeight) > 0 ? Number(window.innerHeight) : 800
       const topInset = floatTopInset()
@@ -2246,6 +2409,8 @@ window.__ModuleLoader__.load({
       }
 
       const paused = snap.status === 'paused'
+      const interrupted = snap.status === 'error'
+      const loading = snap.status === 'loading'
       const stateText = paused
         ? t('ttsPaused')
         : snap.status === 'loading'
@@ -2260,16 +2425,29 @@ window.__ModuleLoader__.load({
         { type: 'button', className: 'dnv-btn dnv-btn-ghost dnv-ttsFloatShelf', onClick: openShelf },
         t('ttsShelf'),
       )
-      const pauseButton = h(
+      const pauseLabel = t(loading ? 'ttsLoading' : paused ? 'ttsResume' : 'ttsPause')
+      const pauseButton = interrupted ? h(
+        'button',
+        { type: 'button', className: 'dnv-btn dnv-ttsFloatReconnect', onClick: readAloudEngine.reconnect },
+        t('ttsReconnect'),
+      ) : h(
         'button',
         {
           type: 'button',
           className: 'dnv-btn dnv-ttsFloatPause',
-          disabled: snap.status === 'loading' || snap.status === 'error',
-          title: paused ? t('ttsResume') : t('ttsPause'),
+          disabled: loading,
+          title: pauseLabel,
           onClick: readAloudEngine.togglePause,
         },
-        paused ? t('ttsResume') : t('ttsPause'),
+        pauseLabel,
+      )
+      const sentenceButton = (direction, key, icon, disabled) => h(
+        'button',
+        {
+          type: 'button', className: 'dnv-btn dnv-btn-ghost', title: t(key), 'aria-label': t(key), disabled,
+          onClick: () => readAloudEngine.moveSentence(direction),
+        },
+        `${icon} ${t(key)}`,
       )
       const exitButton = h(
         'button',
@@ -2329,10 +2507,17 @@ window.__ModuleLoader__.load({
         ),
         h(
           'div',
-          { className: snap.status === 'error' ? 'dnv-ttsFloatText dnv-ttsFloatErr' : 'dnv-ttsFloatText' },
-          snap.error ? `${t('ttsFailed')}: ${snap.error}` : snap.sentence || stateText,
+          { className: 'dnv-ttsFloatText' },
+          snap.sentence || stateText,
         ),
-        h('div', { className: 'dnv-ttsFloatFoot' }, shelfButton, pauseButton, exitButton),
+        interrupted ? h('div', { className: 'dnv-ttsFloatText dnv-ttsFloatErr', role: 'status' }, `${t('ttsFailed')}: ${snap.error}`) : null,
+        h('div', { className: 'dnv-ttsFloatFoot' },
+          shelfButton,
+          sentenceButton(-1, 'ttsPrevious', '‹', snap.index === 0),
+          sentenceButton(1, 'ttsNext', '›', snap.index >= snap.count - 1),
+          pauseButton,
+          exitButton,
+        ),
       )
     }
 
@@ -2573,7 +2758,7 @@ window.__ModuleLoader__.load({
 .dnv-ttsFloatHead .dnv-btn{padding:0 6px;line-height:18px;font-size:12px}
 .dnv-ttsFloatText{padding:2px 10px 6px;white-space:pre-wrap;word-break:break-word;user-select:text}
 .dnv-ttsFloatErr{color:var(--dsw-alias-label-error,var(--dsw-alias-label-primary))}
-.dnv-ttsFloatFoot{display:flex;align-items:center;gap:6px;padding:4px 10px 8px}
+.dnv-ttsFloatFoot{display:flex;flex-wrap:wrap;align-items:center;gap:6px;padding:4px 10px 8px}
 .dnv-ttsFloatFoot .dnv-btn{padding:2px 8px}
 .dnv-ttsFloat-min{display:flex;align-items:center;gap:4px;width:auto;padding:4px 6px;border-radius:999px;cursor:grab;touch-action:none}
 .dnv-ttsFloat-min .dnv-btn{padding:2px 8px}
@@ -2594,6 +2779,8 @@ window.__ModuleLoader__.load({
 .dnv-sourceRow{display:flex;align-items:center;gap:8px;min-width:0;padding:4px 0;border-bottom:1px solid var(--dsw-alias-border-l1);font-size:12.5px}
 .dnv-sourceName{flex:none;max-width:38%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .dnv-sourceUrl{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:11px;color:var(--dsw-alias-label-tertiary);font-family:var(--dsw-alias-font-mono,ui-monospace,monospace)}
+.dnv-pager{display:flex;align-items:center;justify-content:center;gap:10px;margin:4px 0 14px;font-size:12.5px}
+.dnv-pagerInfo{color:var(--dsw-alias-label-secondary)}
 .dnv-sourceSearch{display:flex;gap:8px;margin:14px 0 8px}
 .dnv-resultGroup{display:flex;flex-direction:column;gap:2px;margin-bottom:12px}
 .dnv-resultGroupHead{font-size:12px;font-weight:600;color:var(--dsw-alias-label-secondary);padding:4px 0}
@@ -3090,6 +3277,8 @@ window.__ModuleLoader__.load({
       })
       const progressTimer = React.useRef(null)
       const latest = React.useRef({ index: initial, fraction: 0 })
+      /** True while the saved position came from speech (not from scrolling). */
+      const listening = React.useRef(false)
       /** `{chapter, fraction}` waiting for its chapter body to be rendered. */
       const pendingRestore = React.useRef(null)
 
@@ -3119,7 +3308,7 @@ window.__ModuleLoader__.load({
       }
 
       const flushProgress = () => {
-        const fraction = currentFraction()
+        const fraction = listening.current ? latest.current.fraction : currentFraction()
         if (chapters.length > 0) {
           setReadPercent(Math.min(1, (latest.current.index + fraction) / chapters.length))
         }
@@ -3140,6 +3329,7 @@ window.__ModuleLoader__.load({
         const fraction = Math.min(1, Math.max(0, (offset - start) / Math.max(1, end - start)))
         pendingRestore.current = { chapter, fraction }
         latest.current = { index: chapter, fraction }
+        listening.current = false
         setIndex(chapter)
       }, [text, chapters, book])
 
@@ -3152,6 +3342,7 @@ window.__ModuleLoader__.load({
         restoredRef.current = true
         if (bodyRef.current) bodyRef.current.scrollTop = 0
         latest.current = { index, fraction: 0 }
+        listening.current = false
         if (chapters.length > 0) setReadPercent(Math.min(1, index / chapters.length))
         emitProgress(index, 0)
       }, [index])
@@ -3173,6 +3364,7 @@ window.__ModuleLoader__.load({
       )
 
       const onScroll = () => {
+        listening.current = false
         if (progressTimer.current) clearTimeout(progressTimer.current)
         progressTimer.current = setTimeout(() => {
           progressTimer.current = null
@@ -3195,6 +3387,15 @@ window.__ModuleLoader__.load({
 
       /* -------------------------------------------------------------- listen -- */
 
+      // Where the chapter body starts inside the stored chapter range.
+      const chapterStart = Math.max(0, current.bodyStart ?? current.start ?? 0)
+      const ttsStartOffset = () => {
+        const [start, end] = rangeOf(index)
+        const fraction = listening.current ? latest.current.fraction : currentFraction()
+        const absolute = start + Math.min(1, Math.max(0, fraction)) * (end - start)
+        return Math.max(0, Math.min(chapterText.length, Math.round(absolute - chapterStart)))
+      }
+
       // Same read-aloud controls in both places; the hook is called after
       // chapterText so it always sees the chapter currently on screen.
       const tts = useReadAloud({
@@ -3204,8 +3405,24 @@ window.__ModuleLoader__.load({
         t,
         sourceKey: book?.id ? `${book.id}#${index}` : '',
         chapterTitle: current.title ?? '',
+        getStartOffset: ttsStartOffset,
       })
       const { voices: ttsVoices, state: ttsState, chosen: ttsChosen, error: ttsError } = tts
+
+      // Listening is reading too: each spoken sentence becomes the saved
+      // position, so stopping and pressing 朗读 again resumes from that sentence.
+      React.useEffect(() => {
+        const snap = tts.snapshot
+        if (!snap || !book?.id) return
+        if (snap.sourceKey !== `${book.id}#${index}`) return
+        if (snap.status === 'idle' || !snap.count) return
+        const [start, end] = rangeOf(index)
+        const at = Math.min(end, Math.max(start, chapterStart + (snap.offset ?? 0)))
+        const fraction = Math.min(1, Math.max(0, (at - start) / Math.max(1, end - start)))
+        listening.current = true
+        if (total > 0) setReadPercent(Math.min(1, (index + fraction) / total))
+        emitProgress(index, fraction)
+      }, [tts.snapshot])
 
       /* ---------------------------------------------------- marks and edits -- */
 
@@ -3237,6 +3454,7 @@ window.__ModuleLoader__.load({
         const fraction = Math.min(1, Math.max(0, (offset - start) / Math.max(1, end - start)))
         pendingRestore.current = { chapter, fraction }
         latest.current = { index: chapter, fraction }
+        listening.current = false
         setIndex(chapter)
         setMarksOpen(false)
       }
@@ -3553,7 +3771,9 @@ window.__ModuleLoader__.load({
               title: t('ttsHint'),
               onClick: tts.toggle,
             },
-            ttsState === 'idle' ? `♪ ${t('tts')}` : `■ ${t('ttsStop')}`,
+            tts.canReconnect
+              ? `↻ ${t('ttsReconnect')}`
+              : ttsState === 'idle' ? `♪ ${t('tts')}` : `■ ${t('ttsStop')}`,
           ),
         ),
         marksOpen
@@ -3696,18 +3916,17 @@ window.__ModuleLoader__.load({
     function SourcesPanel({ t, onBack }) {
       const [state, setState] = React.useState({ loading: true, sources: [], error: null, notice: null })
       const [text, setText] = React.useState('')
-      const [query, setQuery] = React.useState('')
-      const [searching, setSearching] = React.useState(false)
-      const [groups, setGroups] = React.useState(null)
-      const [searchErrors, setSearchErrors] = React.useState([])
-      const [importing, setImporting] = React.useState(null)
+      const [page, setPage] = React.useState(1)
       const fileRef = React.useRef(null)
 
       const load = React.useCallback(async () => {
         setState((old) => ({ ...old, loading: true }))
         const result = await fetchJson('sources')
         if (result.ok && result.body?.ok) {
-          setState({ loading: false, sources: result.body.sources ?? [], error: null, notice: null })
+          const sources = result.body.sources ?? []
+          setState({ loading: false, sources, error: null, notice: null })
+          const pages = Math.max(1, Math.ceil(sources.length / SOURCE_PAGE_SIZE))
+          setPage((old) => Math.min(Math.max(1, old), pages))
         } else {
           setState((old) => ({ ...old, loading: false, error: errorText(result) }))
         }
@@ -3772,48 +3991,9 @@ window.__ModuleLoader__.load({
         }
       }
 
-      const search = async () => {
-        const word = query.trim()
-        if (!word) return
-        setSearching(true)
-        setGroups(null)
-        setSearchErrors([])
-        try {
-          const result = await fetchJson(`sources/search?q=${encodeURIComponent(word)}`)
-          if (!result.ok || !result.body?.ok) throw new Error(errorText(result))
-          setGroups(result.body.groups ?? [])
-          setSearchErrors(result.body.errors ?? [])
-        } catch (error) {
-          setGroups(null)
-          setState((old) => ({ ...old, error: error instanceof Error ? error.message : String(error) }))
-        } finally {
-          setSearching(false)
-        }
-      }
-
-      const importBook = async (sourceId, item) => {
-        const key = `${sourceId}|${item.bookUrl}`
-        if (importing !== null) return
-        setImporting(key)
-        setState((old) => ({ ...old, error: null, notice: `正在导入《${item.name}》…` }))
-        try {
-          const result = await fetchJson('sources/import-book', {
-            method: 'POST',
-            headers: { 'content-type': 'application/json' },
-            body: JSON.stringify({ sourceId, bookUrl: item.bookUrl }),
-          })
-          if (!result.ok || !result.body?.ok) throw new Error(errorText(result))
-          setState((old) => ({
-            ...old,
-            notice: fill(t('sourcesImported'), { title: result.body.book?.title ?? item.name, category: result.body.category ?? '' }),
-          }))
-        } catch (error) {
-          setState((old) => ({ ...old, error: error instanceof Error ? error.message : String(error) }))
-        } finally {
-          setImporting(null)
-        }
-      }
-
+      const pageCount = Math.max(1, Math.ceil(state.sources.length / SOURCE_PAGE_SIZE))
+      const currentPage = Math.min(Math.max(1, page), pageCount)
+      const visibleSources = state.sources.slice((currentPage - 1) * SOURCE_PAGE_SIZE, currentPage * SOURCE_PAGE_SIZE)
       return h(
         'div',
         { className: 'dnv-root' },
@@ -3860,7 +4040,7 @@ window.__ModuleLoader__.load({
               ? h('div', { className: 'dnv-status' }, t('loading'))
               : state.sources.length === 0
                 ? h('div', { className: 'dnv-status' }, t('sourcesNone'))
-                : state.sources.map((source) =>
+                : visibleSources.map((source) =>
                     h(
                       'div',
                       { key: source.id, className: 'dnv-sourceRow' },
@@ -3876,59 +4056,30 @@ window.__ModuleLoader__.load({
                     ),
                   ),
           ),
-          h(
-            'div',
-            { className: 'dnv-sourceSearch' },
-            h('input', {
-              className: 'dnv-input',
-              value: query,
-              placeholder: t('sourcesSearchPlaceholder'),
-              onChange: (event) => setQuery(event.target.value),
-              onKeyDown: (event) => {
-                if (event.key === 'Enter') search()
-              },
-            }),
-            h('button', { type: 'button', className: 'dnv-btn', disabled: searching, onClick: search }, searching ? t('sourcesSearching') : t('sourcesSearch')),
-          ),
-          searchErrors.length
-            ? h('div', { className: 'dnv-status dnv-err' }, fill(t('sourcesErrors'), { n: searchErrors.length }))
-            : null,
-          groups !== null
-            ? groups.length === 0
-              ? h('div', { className: 'dnv-status' }, t('sourcesNoResult'))
-              : groups.map((group) =>
-                  h(
-                    'div',
-                    { key: group.sourceId, className: 'dnv-resultGroup' },
-                    h('div', { className: 'dnv-resultGroupHead' }, `${group.sourceName} · ${group.results.length}`),
-                    group.results.map((item) =>
-                      h(
-                        'div',
-                        { key: `${group.sourceId}|${item.bookUrl}`, className: 'dnv-result' },
-                        h(
-                          'div',
-                          { className: 'dnv-resultInfo' },
-                          h('span', { className: 'dnv-resultTitle' }, item.name),
-                          h('span', { className: 'dnv-resultMeta' }, [item.author, item.kind].filter(Boolean).join(' · ')),
-                          item.intro ? h('div', { className: 'dnv-resultIntro' }, item.intro) : null,
-                        ),
-                        h(
-                          'button',
-                          {
-                            type: 'button',
-                            className: 'dnv-btn',
-                            disabled: importing !== null,
-                            onClick: () => importBook(group.sourceId, item),
-                          },
-                          importing === `${group.sourceId}|${item.bookUrl}` ? t('sourcesImporting') : t('sourcesImportBook'),
-                        ),
-                      ),
-                    ),
-                  ),
-                )
+          pageCount > 1
+            ? h(
+                'div',
+                { className: 'dnv-pager dnv-sourcePager' },
+                h('button', { type: 'button', className: 'dnv-btn dnv-btn-ghost dnv-pagerPrev', disabled: currentPage <= 1, onClick: () => setPage(currentPage - 1) }, t('pagerPrev')),
+                h('span', { className: 'dnv-pagerInfo' }, fill(t('pagerInfo'), { page: currentPage, pages: pageCount })),
+                h('button', { type: 'button', className: 'dnv-btn dnv-btn-ghost dnv-pagerNext', disabled: currentPage >= pageCount, onClick: () => setPage(currentPage + 1) }, t('pagerNext')),
+              )
             : null,
         ),
       )
+    }
+
+    /** Normalized title used to split exact-title hits from fuzzy ones. */
+    function titleMatchKey(value) {
+      return String(value ?? '')
+        .normalize('NFKC')
+        .replace(/\s+/g, '')
+        .toLowerCase()
+    }
+
+    function isExactTitle(name, keyword) {
+      const key = titleMatchKey(keyword)
+      return key !== '' && titleMatchKey(name) === key
     }
 
     /**
@@ -3942,6 +4093,20 @@ window.__ModuleLoader__.load({
       const [result, setResult] = React.useState(null)
       const [opening, setOpening] = React.useState('')
       const [openError, setOpenError] = React.useState('')
+      const [query, setQuery] = React.useState('')
+      const [searching, setSearching] = React.useState(false)
+      const [groups, setGroups] = React.useState(null)
+      const [searchErrors, setSearchErrors] = React.useState([])
+      const [searched, setSearched] = React.useState('')
+      const [searchProgress, setSearchProgress] = React.useState(null)
+      const [importing, setImporting] = React.useState(null)
+      const [importProgress, setImportProgress] = React.useState(null)
+      const [searchError, setSearchError] = React.useState('')
+      const [searchNotice, setSearchNotice] = React.useState('')
+      const [importError, setImportError] = React.useState('')
+      const searchAbort = React.useRef(null)
+      const searchRun = React.useRef(0)
+      const aliveRef = React.useRef(true)
 
       const load = React.useCallback(async () => {
         setState((old) => ({ ...old, loading: true, error: null }))
@@ -3958,10 +4123,50 @@ window.__ModuleLoader__.load({
         load()
       }, [load])
 
+      React.useEffect(() => {
+        aliveRef.current = true
+        return () => {
+          aliveRef.current = false
+          searchRun.current += 1
+          const controller = searchAbort.current
+          searchAbort.current = null
+          if (controller) {
+            try {
+              controller.abort()
+            } catch {
+              /* already closed */
+            }
+          }
+        }
+      }, [])
+
+      const cancelSearch = () => {
+        searchRun.current += 1
+        const controller = searchAbort.current
+        searchAbort.current = null
+        if (controller) {
+          try {
+            controller.abort()
+          } catch {
+            /* already closed */
+          }
+        }
+        setSearching(false)
+        setSearchProgress(null)
+      }
+
       const browse = async (category) => {
-        if (busy) return
+        if (busy || importing !== null) return
+        if (searching) cancelSearch()
         setBusy(category)
         setOpenError('')
+        setGroups(null)
+        setSearchErrors([])
+        setSearched('')
+        setSearchProgress(null)
+        setSearchError('')
+        setSearchNotice('')
+        setImportError('')
         try {
           const response = await fetchJson('sources/explore', {
             method: 'POST',
@@ -3997,8 +4202,212 @@ window.__ModuleLoader__.load({
         }
       }
 
+      const runSearch = async (word, refresh) => {
+        searchRun.current += 1
+        const run = searchRun.current
+        const previous = searchAbort.current
+        searchAbort.current = null
+        if (previous) {
+          try {
+            previous.abort()
+          } catch {
+            /* already closed */
+          }
+        }
+        const controller = typeof AbortController === 'function' ? new AbortController() : null
+        searchAbort.current = controller
+        setSearchError('')
+        if (refresh) {
+          setSearchNotice('')
+          setImportError('')
+          setGroups([])
+        }
+        setSearching(true)
+        setSearchErrors([])
+        setSearched(word)
+        setSearchProgress(null)
+        setResult(null)
+        setOpenError('')
+
+        const groupMap = new Map(refresh ? [] : (groups ?? []).map((group) => [group.sourceId, group]))
+        const errorList = []
+        const applyEvent = (event) => {
+          if (searchRun.current !== run || !event || typeof event !== 'object') return
+          if (event.type === 'meta') {
+            setSearchProgress({ done: 0, total: Number(event.pending) || 0 })
+            return
+          }
+          if (event.type === 'group') {
+            groupMap.set(event.sourceId, {
+              sourceId: event.sourceId,
+              sourceName: event.sourceName,
+              results: Array.isArray(event.results) ? event.results : [],
+              cached: event.cached === true,
+            })
+            setGroups(Array.from(groupMap.values()))
+            if (event.cached !== true && Number.isFinite(event.total)) {
+              setSearchProgress({ done: Number(event.done) || 0, total: event.total })
+            }
+            return
+          }
+          if (event.type === 'error') {
+            errorList.push({ sourceId: event.sourceId, sourceName: event.sourceName, message: event.message })
+            setSearchErrors(errorList.slice())
+            if (Number.isFinite(event.total)) {
+              setSearchProgress({ done: Number(event.done) || 0, total: event.total })
+            }
+            return
+          }
+          if (event.type === 'done') setSearchProgress(null)
+        }
+        try {
+          const response = await fetch(
+            apiPath(`sources/search/stream?q=${encodeURIComponent(word)}${refresh ? '' : '&refresh=0'}`),
+            {
+              credentials: 'same-origin',
+              cache: 'no-store',
+              headers: { accept: 'application/x-ndjson' },
+              signal: controller ? controller.signal : undefined,
+            },
+          )
+          await readNdjson(response, applyEvent, '搜索流不可用')
+        } catch (error) {
+          if (searchRun.current === run && !(controller && controller.signal.aborted)) {
+            setSearchError(error instanceof Error ? error.message : String(error))
+          }
+        } finally {
+          if (searchRun.current === run) {
+            setSearching(false)
+            setSearchProgress(null)
+            searchAbort.current = null
+          }
+        }
+      }
+
+      const search = async () => {
+        const word = query.trim()
+        if (!word || searching || importing !== null) return
+        await runSearch(word, true)
+      }
+
+      const importBook = async (sourceId, item) => {
+        const key = `${sourceId}|${item.bookUrl}`
+        if (importing !== null) return
+        const wasSearching = searching
+        const word = searched || query.trim()
+        let pausedRun = searchRun.current
+        if (wasSearching) {
+          /* Pause the remaining source searches: give the import the network,
+             then pick the rest up from the cache once it finishes. */
+          searchRun.current += 1
+          pausedRun = searchRun.current
+          const controller = searchAbort.current
+          searchAbort.current = null
+          if (controller) {
+            try {
+              controller.abort()
+            } catch {
+              /* already closed */
+            }
+          }
+          setSearchProgress(null)
+        }
+        setImporting(key)
+        setImportProgress(null)
+        setImportError('')
+        setSearchNotice(fill(t('sourcesImportPreparing'), { title: item.name }))
+        const controller = new AbortController()
+        let timer
+        const resetTimeout = () => {
+          clearTimeout(timer)
+          timer = setTimeout(() => controller.abort(), 195_000)
+        }
+        resetTimeout()
+        const signal = controller.signal
+        try {
+          const response = await fetch(apiPath('sources/import-book?stream=1'), {
+            method: 'POST',
+            credentials: 'same-origin',
+            cache: 'no-store',
+            headers: { accept: 'application/x-ndjson', 'content-type': 'application/json' },
+            body: JSON.stringify({ sourceId, bookUrl: item.bookUrl }),
+            signal,
+          })
+          let result
+          await readNdjson(response, (event) => {
+            if (event.type === 'error') throw new Error(event.message || t('sourcesImportInterrupted'))
+            if (event.type === 'done') result = event.result
+            if (event.type === 'progress') resetTimeout()
+            if (event.type === 'progress' && searchRun.current === pausedRun && aliveRef.current) {
+              const progress = { done: event.done, total: event.total }
+              setImportProgress(progress)
+              setSearchNotice(fill(t('sourcesImporting'), progress))
+            }
+          }, t('sourcesImportInterrupted'))
+          if (!result?.ok) throw new Error(t('sourcesImportInterrupted'))
+          if (searchRun.current === pausedRun && aliveRef.current) {
+            const partial = result.failedChapters > 0 ? fill(t('sourcesImportPartial'), { n: result.failedChapters }) : ''
+            const title = result.book?.title ?? item.name
+            setSearchNotice(result.appendedChapters > 0
+              ? fill(t('sourcesAppended'), { title, n: result.appendedChapters })
+              : fill(t('sourcesImported'), { title, category: result.category ?? '' }) + partial)
+          }
+        } catch (error) {
+          if (searchRun.current === pausedRun && aliveRef.current) {
+            setSearchNotice('')
+            setImportError(signal.aborted ? t('sourcesImportInterrupted') : error instanceof Error ? error.message : String(error))
+          }
+        } finally {
+          clearTimeout(timer)
+          if (aliveRef.current) {
+            setImporting(null)
+            setImportProgress(null)
+            if (wasSearching && searchRun.current === pausedRun) await runSearch(word, false)
+          }
+        }
+      }
+
       const categories = state.categories ?? []
       const total = result ? result.groups.reduce((sum, group) => sum + (group.results ?? []).length, 0) : 0
+      const totalSearch = (groups ?? []).reduce((sum, group) => sum + (group.results?.length ?? 0), 0)
+      const activeWord = searched || query.trim()
+      const exactMatches = []
+      const fuzzyGroups = []
+      for (const group of groups ?? []) {
+        const fuzzy = []
+        for (const item of group.results ?? []) {
+          if (isExactTitle(item.name, activeWord)) exactMatches.push({ group, item })
+          else fuzzy.push(item)
+        }
+        if (fuzzy.length) fuzzyGroups.push({ sourceId: group.sourceId, sourceName: group.sourceName, results: fuzzy })
+      }
+      const resultRow = (group, item, exact) =>
+        h(
+          'div',
+          {
+            key: `${exact ? 'x' : 'f'}|${group.sourceId}|${item.bookUrl}`,
+            className: exact ? 'dnv-result dnv-exactResult' : 'dnv-result',
+          },
+          h(
+            'div',
+            { className: 'dnv-resultInfo' },
+            h('span', { className: 'dnv-resultTitle' }, item.name),
+            h('span', { className: 'dnv-resultMeta' }, [group.sourceName, item.author, item.kind].filter(Boolean).join(' · ')),
+            item.intro ? h('div', { className: 'dnv-resultIntro' }, item.intro) : null,
+          ),
+          h(
+            'button',
+            {
+              type: 'button',
+              className: 'dnv-btn',
+              disabled: importing !== null,
+              onClick: () => importBook(group.sourceId, item),
+            },
+            importing === `${group.sourceId}|${item.bookUrl}`
+              ? importProgress ? fill(t('sourcesImporting'), importProgress) : fill(t('sourcesImportPreparing'), { title: item.name })
+              : t('sourcesImportBook'),
+          ),
+        )
       return h(
         'div',
         { className: 'dnv-root' },
@@ -4012,6 +4421,61 @@ window.__ModuleLoader__.load({
           'div',
           { className: 'dnv-body' },
           h('p', { className: 'dnv-exploreHint' }, t('exploreHint')),
+          h(
+            'div',
+            { className: 'dnv-sourceSearch dnv-exploreSearch' },
+            h('input', {
+              className: 'dnv-input',
+              value: query,
+              placeholder: t('sourcesSearchPlaceholder'),
+              onChange: (event) => setQuery(event.target.value),
+              onKeyDown: (event) => {
+                if (event.key === 'Enter') search()
+              },
+            }),
+            h('button', { type: 'button', className: 'dnv-btn', disabled: searching || importing !== null, onClick: search }, searching ? t('sourcesSearching') : t('sourcesSearch')),
+          ),
+          searchError ? h('div', { className: 'dnv-status dnv-err' }, searchError) : null,
+          importError ? h('div', { className: 'dnv-status dnv-err' }, importError) : null,
+          searchNotice ? h('div', { className: 'dnv-status dnv-ok' }, searchNotice) : null,
+          searchErrors.length
+            ? h('div', { className: 'dnv-status dnv-err' }, fill(t('sourcesErrors'), { n: searchErrors.length }))
+            : null,
+          searching && searchProgress
+            ? h('div', { className: 'dnv-status dnv-searchProgress' }, fill(t('sourcesSearchProgress'), searchProgress))
+            : null,
+          !searching && groups !== null && totalSearch === 0 && (groups.length > 0 || searchErrors.length === 0)
+            ? h('div', { className: 'dnv-status dnv-noResult' }, fill(t('sourcesNoResult'), { q: searched }))
+            : null,
+          groups !== null && totalSearch > 0
+            ? h(
+                'div',
+                { className: 'dnv-searchResults' },
+                exactMatches.length
+                  ? h(
+                      'div',
+                      { className: 'dnv-resultGroup dnv-exactGroup' },
+                      h('div', { className: 'dnv-resultGroupHead' }, `${t('sourcesExact')} · ${exactMatches.length}`),
+                      exactMatches.map(({ group, item }) => resultRow(group, item, true)),
+                    )
+                  : null,
+                fuzzyGroups.length
+                  ? h(
+                      'div',
+                      { className: 'dnv-fuzzyResults' },
+                      h('div', { className: 'dnv-resultGroupHead' }, t('sourcesFuzzy')),
+                      fuzzyGroups.map((group) =>
+                        h(
+                          'div',
+                          { key: group.sourceId, className: 'dnv-resultGroup' },
+                          h('div', { className: 'dnv-resultGroupHead' }, `${group.sourceName} · ${group.results.length}`),
+                          group.results.map((item) => resultRow(group, item, false)),
+                        ),
+                      ),
+                    )
+                  : null,
+              )
+            : null,
           state.error ? h('div', { className: 'dnv-status dnv-err' }, state.error) : null,
           state.loading && !categories.length
             ? h('div', { className: 'dnv-status' }, t('exploreLoading'))
@@ -4027,7 +4491,7 @@ window.__ModuleLoader__.load({
                         key: entry.category,
                         type: 'button',
                         className: 'dnv-btn dnv-exploreCat',
-                        disabled: Boolean(busy),
+                        disabled: Boolean(busy) || importing !== null,
                         title: `${(entry.sources ?? []).length} ${t('sources')}`,
                         onClick: () => browse(entry.category),
                       },
@@ -4632,6 +5096,8 @@ window.__ModuleLoader__.load({
         inlineParagraphStyle,
         pickVoiceFor,
         splitSpeech,
+        speechPieces,
+        isExactTitle,
         clampFloatPosition,
         floatTopInset,
         readAloudEngine,
