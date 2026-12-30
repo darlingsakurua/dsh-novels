@@ -188,8 +188,23 @@ window.__ModuleLoader__.load({
       scrollbarWidth: 'none',
       overscrollBehavior: 'contain',
     }
-    /** Wrapper that owns the hover controls, so they never scroll with the prose. */
-    const INLINE_WRAP_STYLE = { position: 'relative', width: '100%' }
+    /**
+     * Sit exactly on the chat column's left edge. The strip is a child of the
+     * composer stack, which spans the whole centre column; the transcript
+     * instead pads by (composer clearance + 16px) and centres a column capped
+     * at `--dsh-chat-content-width`. Copy that geometry so the first glyph of
+     * a novel line starts where the message text above it starts.
+     */
+    const INLINE_WRAP_STYLE = {
+      position: 'relative',
+      width: '100%',
+      maxWidth: 'calc(var(--dsh-chat-content-width, 880px) + 2 * var(--dsh-composer-side-clearance, 16px) + 32px)',
+      margin: '0 auto',
+      paddingInline: 'calc(var(--dsh-composer-side-clearance, 16px) + 16px)',
+      boxSizing: 'border-box',
+    }
+    /** Inner box that owns the hover controls, so they never scroll with the prose. */
+    const INLINE_CORE_STYLE = { position: 'relative', width: '100%' }
     const INLINE_TEXT_STYLE = {
       whiteSpace: 'pre-wrap',
       wordBreak: 'break-word',
@@ -271,26 +286,84 @@ window.__ModuleLoader__.load({
       return { voice: best.id, name: best.name, style: best.style, reason: genre ? `genre:${genre}` : 'default' }
     }
 
-    /** Split a chapter into Edge-TTS sized requests on sentence boundaries. */
-    function splitSpeech(text, limit = 900) {
+    /**
+     * Split a chapter into Edge-TTS requests, one sentence per request. The
+     * floating card shows the piece being spoken, so a piece has to be a
+     * single sentence; an overlong sentence is cut at commas/clauses to keep
+     * requests under `limit` characters.
+     */
+    function splitSpeech(text, limit = 160) {
       const body = String(text ?? '').replace(/\s+/g, ' ').trim()
       if (!body) return []
-      const max = Math.max(100, Number(limit) || 900)
-      const pieces = []
-      let rest = body
-      while (rest.length > max) {
-        let cut = -1
-        const window = rest.slice(0, max)
-        for (const mark of ['。', '！', '？', '.', '!', '?', '；', ';', '…']) {
-          const at = window.lastIndexOf(mark)
-          if (at > cut) cut = at
+      const max = Math.max(20, Number(limit) || 160)
+      const marks = '。！？!?…'
+      const closers = '”’」』）)》】"'
+      const sentences = []
+      let sentence = ''
+      for (let at = 0; at < body.length; at += 1) {
+        const ch = body[at]
+        sentence += ch
+        const dot =
+          ch === '.' && (at + 1 === body.length || /[\s”’」』）)》】"']/.test(body[at + 1]))
+        if (!marks.includes(ch) && !dot) continue
+        while (at + 1 < body.length && (marks.includes(body[at + 1]) || closers.includes(body[at + 1]))) {
+          at += 1
+          sentence += body[at]
         }
-        if (cut < max * 0.4) cut = max - 1
-        pieces.push(rest.slice(0, cut + 1).trim())
-        rest = rest.slice(cut + 1).trim()
+        sentences.push(sentence)
+        sentence = ''
       }
-      if (rest) pieces.push(rest)
+      if (sentence) sentences.push(sentence)
+      const pieces = []
+      for (const raw of sentences) {
+        let rest = raw.trim()
+        while (rest.length > max) {
+          const window = rest.slice(0, max)
+          let cut = -1
+          for (const mark of ['，', ',', '、', '；', ';', '：', ':', ' ', '—']) {
+            const spot = window.lastIndexOf(mark)
+            if (spot > cut) cut = spot
+          }
+          if (cut < max * 0.35) cut = max - 1
+          pieces.push(rest.slice(0, cut + 1).trim())
+          rest = rest.slice(cut + 1).trim()
+        }
+        if (rest) pieces.push(rest)
+      }
       return pieces.filter(Boolean)
+    }
+
+    /** Bounds for the draggable read-aloud card: inside the viewport and below the caption strip. */
+    function clampFloatPosition(x, y, width, height, viewportWidth, viewportHeight, margin = 8, topInset = 0) {
+      const maxX = Math.max(margin, Math.round(viewportWidth - width - margin))
+      const maxY = Math.max(margin, Math.round(viewportHeight - height - margin))
+      const minY = Math.min(Math.max(margin, Math.round(topInset)), maxY)
+      return {
+        x: Math.min(Math.max(margin, Math.round(x)), maxX),
+        y: Math.min(Math.max(minY, Math.round(y)), maxY),
+      }
+    }
+
+    /**
+     * Top of the area that belongs to the window caption (the Windows title
+     * bar is a dragging region and swallows pointer input). Read the same
+     * custom property DSH itself uses, so the card never sits in that strip.
+     */
+    function floatTopInset() {
+      if (typeof document === 'undefined') return 0
+      const root = document.documentElement
+      if (!root || typeof root.hasAttribute !== 'function') return 0
+      try {
+        if (root.hasAttribute('data-fullscreen')) return 20
+        if (root.hasAttribute('data-windows-titlebar')) {
+          const caption = Number.parseFloat(root.style?.getPropertyValue?.('--dsh-windows-titlebar-height') || '')
+          return (Number.isFinite(caption) ? caption : 40) + 20
+        }
+        if (typeof root.getAttribute === 'function' && root.getAttribute('data-platform') === 'darwin') return 68
+        return 0
+      } catch {
+        return 0
+      }
     }
 
     const zh = {
@@ -391,6 +464,34 @@ window.__ModuleLoader__.load({
       sourcesImported: '已导入《{title}》· {category}',
       sourcesErrors: '有 {n} 个书源搜索失败',
       sourcesAlready: '该书已在导入中或导入完成',
+      tabShelf: '书架',
+      tabExplore: '书源发现',
+      tabSources: '书源',
+      exploreHint: '选一个分类，从已启用的书源里找书。书籍只在这里展示，点开一本时才会加入书架。',
+      exploreLoading: '正在读取分类…',
+      exploreEmpty: '还没有支持分类浏览的已启用书源',
+      exploreBusy: '正在浏览「{category}」…',
+      exploreFound: '「{category}」· 共 {total} 本',
+      exploreOpening: '正在加入书架并获取正文…',
+      exploreOpenFailed: '打开失败',
+      exploreAdded: '已将 {added} 本书加入书架 · {category}',
+      exploreNothing: '「{category}」没有找到书',
+      exploreErrors: '有 {n} 个书源浏览失败',
+      exploreFailed: '浏览失败',
+      exploreGo: '去书架看看',
+      filterAll: '全部',
+      batchDelete: '批量删除',
+      batchDone: '完成',
+      batchDeleteGo: '删除所选',
+      batchSelectAll: '全选',
+      batchSelectNone: '取消全选',
+      batchSelected: '已选 {n} 本',
+      batchDeleting: '正在删除…',
+      batchDeleteConfirm: '确定删除选中的 {n} 本书？正文与章节记录都会移除。',
+      batchDeleted: '已删除 {n} 本书',
+      batchDeleteFailed: '有 {n} 本删除失败',
+      batchSelectBook: '选择这本书',
+      remoteTag: '在线',
       category: '分类',
       tts: '朗读',
       ttsStop: '停止',
@@ -400,6 +501,16 @@ window.__ModuleLoader__.load({
       ttsFailed: '朗读失败',
       ttsReading: '正在听：{name}（{style}）',
       ttsHint: '听书：按题材与正文语气自动选音色（Edge TTS，需联网）',
+      ttsPause: '暂停',
+      ttsResume: '继续',
+      ttsPaused: '已暂停',
+      ttsSpeaking: '正在朗读',
+      ttsFloat: '朗读浮窗',
+      ttsDragHint: '按住顶栏拖动',
+      ttsShelf: '回到书架',
+      ttsExit: '退出',
+      ttsMin: '最小化',
+      ttsExpand: '展开',
     }
 
     const en = {
@@ -500,6 +611,34 @@ window.__ModuleLoader__.load({
       sourcesImported: 'Imported “{title}” · {category}',
       sourcesErrors: '{n} sources failed to search',
       sourcesAlready: 'This book is already importing or imported',
+      tabShelf: 'Shelf',
+      tabExplore: 'Discover',
+      tabSources: 'Sources',
+      exploreHint: 'Pick a category to browse enabled sources. Books are listed here only; opening one adds it to your shelf.',
+      exploreLoading: 'Loading categories…',
+      exploreEmpty: 'No enabled source supports category browsing yet',
+      exploreBusy: 'Browsing “{category}”…',
+      exploreFound: '{category} · {total} book(s) found',
+      exploreOpening: 'Adding to shelf and downloading the text…',
+      exploreOpenFailed: 'Could not open the book',
+      exploreAdded: '{added} book(s) added to the shelf · {category}',
+      exploreNothing: 'No books found · {category}',
+      exploreErrors: '{n} sources failed to browse',
+      exploreFailed: 'Browse failed',
+      exploreGo: 'Open shelf',
+      filterAll: 'All',
+      batchDelete: 'Batch delete',
+      batchDone: 'Done',
+      batchDeleteGo: 'Delete selected',
+      batchSelectAll: 'Select all',
+      batchSelectNone: 'Clear selection',
+      batchSelected: '{n} selected',
+      batchDeleting: 'Deleting…',
+      batchDeleteConfirm: 'Delete {n} selected books? Their text and chapter maps will be removed.',
+      batchDeleted: 'Deleted {n} book(s)',
+      batchDeleteFailed: '{n} book(s) could not be deleted',
+      batchSelectBook: 'Select this book',
+      remoteTag: 'Online',
       category: 'Genre',
       tts: 'Read aloud',
       ttsStop: 'Stop',
@@ -509,6 +648,16 @@ window.__ModuleLoader__.load({
       ttsFailed: 'Speech failed',
       ttsReading: 'Listening: {name} ({style})',
       ttsHint: 'Read aloud: picks a voice by genre and prose mood (Edge TTS, online)',
+      ttsPause: 'Pause',
+      ttsResume: 'Resume',
+      ttsPaused: 'Paused',
+      ttsSpeaking: 'Reading aloud',
+      ttsFloat: 'Read-aloud window',
+      ttsDragHint: 'Drag the top bar to move',
+      ttsShelf: 'Back to shelf',
+      ttsExit: 'Exit',
+      ttsMin: 'Minimize',
+      ttsExpand: 'Expand',
     }
 
     /* ------------------------------------------------------- text pipeline -- */
@@ -1150,6 +1299,16 @@ window.__ModuleLoader__.load({
     let navigateToPanel = () => {}
 
     /**
+     * Mounted novels panels on the shelf request. The read-aloud card lives in
+     * the shell overlay, outside the panel, so it asks the open panel to leave
+     * its reader before selecting the full shelf.
+     */
+    const shelfRequests = new Set()
+    function requestShelf() {
+      for (const show of [...shelfRequests]) show()
+    }
+
+    /**
      * Document-level reading keys. They are captured before the composer sees
      * them and never move focus, so they work anywhere in the window.
      *
@@ -1275,9 +1434,21 @@ window.__ModuleLoader__.load({
               setLoaded({ book: null, chapters: [], text: null, error: errorText(meta) })
               return
             }
+            let fresh = meta.body.book ?? null
+            let chapters = meta.body.chapters ?? []
+            if (fresh?.remote === true) {
+              const fetched = await fetchJson(`books/${wanted}/fetch`, { method: 'POST' })
+              if (cancelled) return
+              if (!fetched.ok || !fetched.body?.ok) {
+                setLoaded({ book: null, chapters: [], text: null, error: errorText(fetched) })
+                return
+              }
+              fresh = fetched.body.book ?? fresh
+              chapters = fetched.body.chapters ?? chapters
+            }
             const text = await fetchText(`books/${wanted}/text`)
             if (cancelled) return
-            entry = { book: meta.body.book ?? null, chapters: meta.body.chapters ?? [], text }
+            entry = { book: fresh, chapters, text }
             bookCache.set(wanted, entry)
           }
           const progress = entry.book?.progress ?? {}
@@ -1488,6 +1659,16 @@ window.__ModuleLoader__.load({
       }, [index, bodyText])
 
       const chapterText = bodyText.slice(0, INLINE_DOM_CHARS)
+      /* Read-aloud works from the strip too; it reads the whole chapter, not
+         just the part painted in the window. */
+      const tts = useReadAloud({
+        text: bodyText,
+        book: loaded.book,
+        prefs,
+        t,
+        sourceKey: loaded.book?.id ? `${loaded.book.id}#${index}` : '',
+        chapterTitle: current?.title ?? '',
+      })
 
       const lines = Math.max(
         INLINE_MIN_LINES,
@@ -1536,26 +1717,46 @@ window.__ModuleLoader__.load({
           .catch(() => {})
       }
 
+      /* Read-aloud is no longer hidden inside the hover-only line group: it
+         always stays reachable in the strip, next to the expand button. */
+      const listenButton = h(
+        'button',
+        {
+          type: 'button',
+          className: tts.state === 'idle' ? 'dnv-inlineListen' : 'dnv-inlineListen dnv-inlineListen-on',
+          title: tts.error ? `${t('ttsFailed')}: ${tts.error}` : tts.state === 'idle' ? t('tts') : t('ttsStop'),
+          'aria-label': tts.state === 'idle' ? t('tts') : t('ttsStop'),
+          'aria-pressed': tts.state === 'idle' ? 'false' : 'true',
+          onClick: (event) => {
+            event.stopPropagation()
+            tts.toggle()
+          },
+        },
+        tts.state === 'idle' ? '♪' : '■',
+      )
+
       const lineButtons = h(
         'div',
         { key: 'lines', className: 'dnv-inlineLines', role: 'group', 'aria-label': t('inlineLines') },
-        Array.from({ length: INLINE_MAX_LINES }, (_, step) => INLINE_MIN_LINES + step).map((value) =>
-          h(
-            'button',
-            {
-              key: `line${value}`,
-              type: 'button',
-              className: value === lines ? 'dnv-lineBtn dnv-lineBtn-on' : 'dnv-lineBtn',
-              title: fill(t('inlineLinesHint'), { n: value }),
-              'aria-pressed': value === lines ? 'true' : 'false',
-              onClick: (event) => {
-                event.stopPropagation()
-                changeLines(value)
+        [
+          ...Array.from({ length: INLINE_MAX_LINES }, (_, step) => INLINE_MIN_LINES + step).map((value) =>
+            h(
+              'button',
+              {
+                key: `line${value}`,
+                type: 'button',
+                className: value === lines ? 'dnv-lineBtn dnv-lineBtn-on' : 'dnv-lineBtn',
+                title: fill(t('inlineLinesHint'), { n: value }),
+                'aria-pressed': value === lines ? 'true' : 'false',
+                onClick: (event) => {
+                  event.stopPropagation()
+                  changeLines(value)
+                },
               },
-            },
-            String(value),
+              String(value),
+            ),
           ),
-        ),
+        ],
       )
 
       if (!current) return null
@@ -1571,10 +1772,15 @@ window.__ModuleLoader__.load({
           { className: 'dnv-inlineWrap', style: INLINE_WRAP_STYLE },
           h(
             'div',
-            { className: 'dnv-inline', style: boxStyle, ref: tall },
-            h('div', { className: 'dnv-inlineText', style: textStyle }, loaded.error ?? t('inlineEmpty')),
+            { className: 'dnv-inlineCore', style: INLINE_CORE_STYLE },
+            h(
+              'div',
+              { className: 'dnv-inline', style: boxStyle, ref: tall },
+              h('div', { className: 'dnv-inlineText', style: textStyle }, loaded.error ?? t('inlineEmpty')),
+            ),
+            lineButtons,
+            listenButton,
           ),
-          lineButtons,
         )
       }
       const paragraphs = chapterText
@@ -1586,46 +1792,547 @@ window.__ModuleLoader__.load({
         { className: 'dnv-inlineWrap', style: INLINE_WRAP_STYLE },
         h(
           'div',
-          {
-            className: 'dnv-inline',
-            style: boxStyle,
-            ref: tall,
-            tabIndex: 0,
-            onKeyDown,
-            /* Wheel and touch scrolling are left completely alone: realigning
-               after they stop made the page visibly jump a line. */
-            onScroll: (event) => syncOffset(event.currentTarget),
-            onDoubleClick: () => navigateToPanel(FULL_PANEL_KEY),
-          },
+          { className: 'dnv-inlineCore', style: INLINE_CORE_STYLE },
           h(
             'div',
-            { className: 'dnv-inlineText', style: textStyle, key: 'text' },
-            paragraphs.length > 0
-              ? paragraphs.map((line, position) =>
-                  h(
-                    'p',
-                    { key: `p${position}`, style: inlineParagraphStyle() },
-                    line,
-                  ),
-                )
-              : chapterText,
+            {
+              className: 'dnv-inline',
+              style: boxStyle,
+              ref: tall,
+              tabIndex: 0,
+              onKeyDown,
+              /* Wheel and touch scrolling are left completely alone: realigning
+                 after they stop made the page visibly jump a line. */
+              onScroll: (event) => syncOffset(event.currentTarget),
+              onDoubleClick: () => navigateToPanel(FULL_PANEL_KEY),
+            },
+            h(
+              'div',
+              { className: 'dnv-inlineText', style: textStyle, key: 'text' },
+              paragraphs.length > 0
+                ? paragraphs.map((line, position) =>
+                    h(
+                      'p',
+                      { key: `p${position}`, style: inlineParagraphStyle() },
+                      line,
+                    ),
+                  )
+                : chapterText,
+            ),
+          ),
+          lineButtons,
+          listenButton,
+          h(
+            'button',
+            {
+              key: 'expand',
+              type: 'button',
+              className: 'dnv-inlineExpand',
+              title: t('inlineOpen'),
+              onClick: (event) => {
+                event.stopPropagation()
+                navigateToPanel(FULL_PANEL_KEY)
+              },
+            },
+            '⤢',
           ),
         ),
-        lineButtons,
-        h(
-          'button',
+      )
+    }
+
+    /**
+     * Page-wide read-aloud engine. It lives for the whole module, not for one
+     * view: leaving the reader (or opening another conversation view) unmounts
+     * its controls, and the audio has to keep going. Only `stop()` or starting
+     * another run interrupts what is playing.
+     */
+    function createReadAloudEngine() {
+      let snapshot = {
+        status: 'idle',
+        error: '',
+        voices: [],
+        chosen: null,
+        index: 0,
+        count: 0,
+        sentence: '',
+        sourceKey: '',
+        bookId: '',
+        bookTitle: '',
+        chapterTitle: '',
+      }
+      const listeners = new Set()
+      let run = 0
+      let audio = null
+      let abortPlayback = null
+      let voicesPromise = null
+      let cache = new Map()
+      let piecesRef = []
+      let pickedVoice = null
+      let tRef = (key) => key
+
+      const emit = (patch) => {
+        snapshot = { ...snapshot, ...patch }
+        for (const listener of Array.from(listeners)) {
+          try {
+            listener(snapshot)
+          } catch {
+            /* a broken view must not stop speech */
+          }
+        }
+      }
+
+      const subscribe = (listener) => {
+        listeners.add(listener)
+        return () => {
+          listeners.delete(listener)
+        }
+      }
+
+      const getSnapshot = () => snapshot
+
+      const failMessage = async (response, t) => {
+        let message = t('ttsFailed')
+        try {
+          const body = await response.json()
+          if (body?.message) message = body.message
+        } catch {
+          /* non-JSON failure body */
+        }
+        return new Error(message)
+      }
+
+      const requestPiece = (index) => {
+        if (cache.has(index)) return cache.get(index)
+        const piece = piecesRef[index]
+        const runAtRequest = run
+        const promise = (async () => {
+          const response = await fetch(apiPath('tts'), {
+            method: 'POST',
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({
+              text: piece,
+              voice: pickedVoice?.voice ?? 'zh-CN-XiaoxiaoNeural',
+              rate: '+0%',
+              pitch: '+0Hz',
+            }),
+          })
+          if (runAtRequest !== run) throw new Error('cancelled')
+          if (!response.ok) throw await failMessage(response, tRef)
+          return response.blob()
+        })()
+        promise.catch(() => {})
+        cache.set(index, promise)
+        return promise
+      }
+
+      const releaseAudio = () => {
+        const abort = abortPlayback
+        abortPlayback = null
+        const current = audio
+        audio = null
+        if (current) {
+          try {
+            current.onended = null
+            current.onerror = null
+            current.pause()
+          } catch {
+            /* the element may already be gone */
+          }
+        }
+        if (abort) abort()
+      }
+
+      const stop = () => {
+        run += 1
+        releaseAudio()
+        cache = new Map()
+        piecesRef = []
+        emit({ status: 'idle', error: '', sentence: '', index: 0, count: 0 })
+      }
+
+      const ensureVoices = () => {
+        if (!voicesPromise) {
+          voicesPromise = fetchJson('tts/voices')
+            .then((result) => {
+              if (result.ok && result.body?.ok && Array.isArray(result.body.voices)) {
+                emit({ voices: result.body.voices })
+                return result.body.voices
+              }
+              return []
+            })
+            .catch(() => [])
+        }
+        return voicesPromise
+      }
+
+      const togglePause = () => {
+        const current = audio
+        if (snapshot.status === 'playing' && current) {
+          try {
+            current.pause()
+          } catch {
+            /* ignore */
+          }
+          emit({ status: 'paused' })
+        } else if (snapshot.status === 'paused' && current) {
+          emit({ status: 'playing' })
+          try {
+            const played = current.play()
+            if (played && typeof played.catch === 'function') {
+              played.catch((failure) => {
+                if (snapshot.status !== 'idle') {
+                  emit({ status: 'error', error: failure instanceof Error ? failure.message : String(failure) })
+                }
+              })
+            }
+          } catch (failure) {
+            emit({ status: 'error', error: failure instanceof Error ? failure.message : String(failure) })
+          }
+        }
+      }
+
+      const playBlob = (blob) =>
+        new Promise((resolve, reject) => {
+          const url = URL.createObjectURL(blob)
+          let settled = false
+          let abort = null
+          const finish = (isError, failure) => {
+            if (settled) return
+            settled = true
+            if (abortPlayback === abort) abortPlayback = null
+            URL.revokeObjectURL(url)
+            if (isError) reject(failure)
+            else resolve()
+          }
+          abort = () => finish(false)
+          abortPlayback = abort
+          const element = new Audio(url)
+          audio = element
+          const mine = run
+          element.onended = () => {
+            if (audio === element) audio = null
+            finish(false)
+          }
+          element.onerror = () => {
+            if (audio === element) audio = null
+            finish(true, new Error(tRef('ttsFailed')))
+          }
+          let started
+          try {
+            started = element.play()
+          } catch (failure) {
+            finish(true, failure)
+            return
+          }
+          if (started && typeof started.then === 'function') {
+            started
+              .then(() => {
+                if (mine === run && audio === element && snapshot.status !== 'paused') emit({ status: 'playing' })
+              })
+              .catch((failure) => {
+                /* pause() while play() is still pending rejects with AbortError */
+                if (failure?.name === 'AbortError' && snapshot.status === 'paused') return
+                finish(true, failure)
+              })
+          } else if (mine === run && audio === element) {
+            emit({ status: 'playing' })
+          }
+        })
+
+      const start = async ({ text, book, prefs, t, sourceKey = '', chapterTitle = '' }) => {
+        const list = splitSpeech(text)
+        if (!list.length) return
+        run += 1
+        const mine = run
+        releaseAudio()
+        cache = new Map()
+        piecesRef = list
+        tRef = t
+        emit({
+          status: 'loading',
+          error: '',
+          sentence: '',
+          index: 0,
+          count: list.length,
+          sourceKey,
+          bookId: book?.id ?? '',
+          bookTitle: book?.title ?? '',
+          chapterTitle,
+          chosen: null,
+        })
+        try {
+          const voices = snapshot.voices.length ? snapshot.voices : await ensureVoices()
+          if (mine !== run) return
+          const picked = pickVoiceFor({
+            category: book?.category ?? '',
+            explicit: prefs?.ttsVoice && prefs.ttsVoice !== 'auto' ? prefs.ttsVoice : '',
+            voices,
+            text: String(text ?? '').slice(0, 4000),
+          })
+          pickedVoice = picked
+          emit({ chosen: picked })
+          for (let index = 0; index < list.length; index += 1) {
+            if (mine !== run) return
+            emit({ index, sentence: list[index] })
+            const blob = await requestPiece(index)
+            if (mine !== run) return
+            cache.delete(index)
+            // Prefetch only the next piece while this one plays.
+            if (index + 1 < list.length) requestPiece(index + 1)
+            await playBlob(blob)
+          }
+          if (mine === run) emit({ status: 'idle', sentence: '', index: 0, count: 0 })
+        } catch (failure) {
+          if (mine === run) {
+            emit({
+              status: 'error',
+              error: failure instanceof Error ? failure.message : String(failure),
+            })
+          }
+        }
+      }
+
+      return { subscribe, getSnapshot, ensureVoices, start, stop, togglePause }
+    }
+
+    const readAloudEngine = createReadAloudEngine()
+
+    /**
+     * View binding of the shared engine. Unmounting a view does not stop the
+     * audio; only switching chapters inside the same mounted view does.
+     */
+    function useReadAloud({ text, book, prefs, t, sourceKey = '', chapterTitle = '' }) {
+      const [snap, setSnap] = React.useState(() => readAloudEngine.getSnapshot())
+
+      React.useEffect(() => {
+        setSnap(readAloudEngine.getSnapshot())
+        return readAloudEngine.subscribe(setSnap)
+      }, [])
+
+      React.useEffect(() => {
+        readAloudEngine.ensureVoices()
+      }, [])
+
+      const keyRef = React.useRef(sourceKey)
+      React.useEffect(() => {
+        const before = keyRef.current
+        keyRef.current = sourceKey
+        if (before && before !== sourceKey && readAloudEngine.getSnapshot().sourceKey === before) {
+          readAloudEngine.stop()
+        }
+      }, [sourceKey])
+
+      const toggle = React.useCallback(() => {
+        if (readAloudEngine.getSnapshot().status !== 'idle') {
+          readAloudEngine.stop()
+          return
+        }
+        return readAloudEngine.start({ text, book, prefs, t, sourceKey, chapterTitle })
+      }, [text, book, prefs, t, sourceKey, chapterTitle])
+
+      return {
+        voices: snap.voices,
+        state: snap.status,
+        chosen: snap.chosen,
+        error: snap.error,
+        stop: readAloudEngine.stop,
+        toggle,
+        snapshot: snap,
+      }
+    }
+
+    const TTS_FLOAT_KEY = 'dsh-novels.tts-float'
+
+    function readFloatPosition() {
+      try {
+        if (typeof localStorage === 'undefined') return null
+        const raw = localStorage.getItem(TTS_FLOAT_KEY)
+        if (!raw) return null
+        const parsed = JSON.parse(raw)
+        if (!parsed || !Number.isFinite(parsed.x) || !Number.isFinite(parsed.y)) return null
+        return { x: Math.round(parsed.x), y: Math.round(parsed.y) }
+      } catch {
+        return null
+      }
+    }
+
+    function saveFloatPosition(position) {
+      try {
+        if (typeof localStorage === 'undefined') return
+        localStorage.setItem(TTS_FLOAT_KEY, JSON.stringify({ x: Math.round(position.x), y: Math.round(position.y) }))
+      } catch {
+        /* the position is a convenience, never required for playback */
+      }
+    }
+
+    /**
+     * Draggable card in the shell overlay showing the sentence being spoken.
+     * It belongs to the engine, not to the reader, so the reading stays
+     * controllable after switching away from the reader view.
+     */
+    function TtsFloat({ t }) {
+      const [snap, setSnap] = React.useState(() => readAloudEngine.getSnapshot())
+      const [position, setPosition] = React.useState(() => readFloatPosition())
+      const [minimized, setMinimized] = React.useState(false)
+      const positionRef = React.useRef(position)
+
+      React.useEffect(() => {
+        setSnap(readAloudEngine.getSnapshot())
+        return readAloudEngine.subscribe(setSnap)
+      }, [])
+
+      React.useEffect(() => {
+        if (snap.status === 'idle') setMinimized(false)
+      }, [snap.status])
+
+      if (snap.status === 'idle') return null
+
+      const width = minimized ? 224 : 320
+      const height = minimized ? 34 : 132
+      const viewportW = typeof window !== 'undefined' && Number(window.innerWidth) > 0 ? Number(window.innerWidth) : 1280
+      const viewportH = typeof window !== 'undefined' && Number(window.innerHeight) > 0 ? Number(window.innerHeight) : 800
+      const topInset = floatTopInset()
+      const spot = position ? clampFloatPosition(position.x, position.y, width, height, viewportW, viewportH, 8, topInset) : null
+
+      const startDrag = (event) => {
+        event.stopPropagation?.()
+        if (typeof window === 'undefined' || typeof window.addEventListener !== 'function') return
+        if (event.button !== undefined && event.button !== 0) return
+        if (event.target && typeof event.target.closest === 'function' && event.target.closest('button')) return
+        const startX = Number(event.clientX) || 0
+        const startY = Number(event.clientY) || 0
+        let origin = positionRef.current
+        if (!origin) {
+          let rect = { left: viewportW - width - 20, top: viewportH - height - 104 }
+          try {
+            const measured = event.currentTarget?.getBoundingClientRect?.()
+            if (measured) rect = measured
+          } catch {
+            /* fall back to the default corner */
+          }
+          origin = { x: rect.left, y: rect.top }
+        }
+        origin = clampFloatPosition(origin.x, origin.y, width, height, viewportW, viewportH, 8, topInset)
+        positionRef.current = origin
+        const move = (ev) => {
+          const next = clampFloatPosition(
+            origin.x + (Number(ev.clientX) - startX),
+            origin.y + (Number(ev.clientY) - startY),
+            width,
+            height,
+            viewportW,
+            viewportH,
+            8,
+            topInset,
+          )
+          positionRef.current = next
+          setPosition(next)
+        }
+        const finish = () => {
+          window.removeEventListener('pointermove', move)
+          window.removeEventListener('pointerup', finish)
+          window.removeEventListener('pointercancel', finish)
+          if (positionRef.current) saveFloatPosition(positionRef.current)
+        }
+        window.addEventListener('pointermove', move)
+        window.addEventListener('pointerup', finish)
+        window.addEventListener('pointercancel', finish)
+        if (typeof event.preventDefault === 'function') event.preventDefault()
+      }
+
+      const openShelf = () => {
+        requestShelf()
+        navigateToPanel(FULL_PANEL_KEY)
+      }
+
+      const paused = snap.status === 'paused'
+      const stateText = paused
+        ? t('ttsPaused')
+        : snap.status === 'loading'
+          ? t('ttsLoading')
+          : snap.status === 'error'
+            ? t('ttsFailed')
+            : t('ttsSpeaking')
+      const style = spot ? { left: `${spot.x}px`, top: `${spot.y}px`, right: 'auto', bottom: 'auto' } : undefined
+
+      const shelfButton = h(
+        'button',
+        { type: 'button', className: 'dnv-btn dnv-btn-ghost dnv-ttsFloatShelf', onClick: openShelf },
+        t('ttsShelf'),
+      )
+      const pauseButton = h(
+        'button',
+        {
+          type: 'button',
+          className: 'dnv-btn dnv-ttsFloatPause',
+          disabled: snap.status === 'loading' || snap.status === 'error',
+          title: paused ? t('ttsResume') : t('ttsPause'),
+          onClick: readAloudEngine.togglePause,
+        },
+        paused ? t('ttsResume') : t('ttsPause'),
+      )
+      const exitButton = h(
+        'button',
+        { type: 'button', className: 'dnv-btn dnv-ttsFloatExit', onClick: readAloudEngine.stop },
+        t('ttsExit'),
+      )
+
+      if (minimized) {
+        return h(
+          'div',
           {
-            key: 'expand',
-            type: 'button',
-            className: 'dnv-inlineExpand',
-            title: t('inlineOpen'),
-            onClick: (event) => {
-              event.stopPropagation()
-              navigateToPanel(FULL_PANEL_KEY)
-            },
+            className: spot ? 'dnv-ttsFloat dnv-ttsFloat-min dnv-ttsFloat-moved' : 'dnv-ttsFloat dnv-ttsFloat-min',
+            style,
+            role: 'dialog',
+            'aria-label': t('ttsFloat'),
+            onPointerDown: startDrag,
           },
-          '⤢',
+          h(
+            'button',
+            {
+              type: 'button',
+              className: 'dnv-btn dnv-btn-ghost dnv-ttsFloatExpand',
+              title: t('ttsExpand'),
+              onClick: () => setMinimized(false),
+            },
+            '⤢',
+          ),
+          shelfButton,
+          pauseButton,
+          exitButton,
+        )
+      }
+
+      return h(
+        'div',
+        {
+          className: spot ? 'dnv-ttsFloat dnv-ttsFloat-moved' : 'dnv-ttsFloat',
+          style,
+          role: 'dialog',
+          'aria-label': t('ttsFloat'),
+        },
+        h(
+          'div',
+          { className: 'dnv-ttsFloatHead', onPointerDown: startDrag, title: t('ttsDragHint') },
+          h('span', { className: 'dnv-ttsFloatGrip' }, '⠿'),
+          h(
+            'button',
+            {
+              type: 'button',
+              className: 'dnv-btn dnv-btn-ghost dnv-ttsFloatMin',
+              title: t('ttsMin'),
+              'aria-label': t('ttsMin'),
+              onClick: () => setMinimized(true),
+            },
+            '—',
+          ),
         ),
+        h(
+          'div',
+          { className: snap.status === 'error' ? 'dnv-ttsFloatText dnv-ttsFloatErr' : 'dnv-ttsFloatText' },
+          snap.error ? `${t('ttsFailed')}: ${snap.error}` : snap.sentence || stateText,
+        ),
+        h('div', { className: 'dnv-ttsFloatFoot' }, shelfButton, pauseButton, exitButton),
       )
     }
 
@@ -1844,17 +2551,32 @@ window.__ModuleLoader__.load({
         .dnv-inlineToggle[aria-pressed="true"]{color:var(--dsw-alias-label-primary);border-color:var(--dsw-alias-border-l2);background:var(--dsw-alias-interactive-bg-hover)}
 .dnv-iconHit{display:inline-flex;align-items:center;justify-content:center;cursor:pointer}
 .dnv-inlineWrap{position:relative;width:100%}
+.dnv-inlineCore{position:relative;width:100%}
 .dnv-inline{position:relative;font:inherit;line-height:1.7;color:var(--dsw-alias-label-primary);cursor:text;outline:none;user-select:text;overflow-y:auto;overflow-x:hidden;scrollbar-width:none;overscroll-behavior:contain}
 .dnv-inline::-webkit-scrollbar{width:0;height:0;display:none}
 .dnv-inlineText{white-space:pre-wrap;word-break:break-word;font-family:inherit;font-weight:400}
 .dnv-inlineExpand{position:absolute;top:0;right:4px;appearance:none;border:0;background:transparent;color:var(--dsw-alias-label-tertiary);font-size:11px;line-height:1;padding:3px 4px;border-radius:4px;cursor:pointer;opacity:0}
 .dnv-inlineWrap:hover .dnv-inlineExpand,.dnv-inlineExpand:focus-visible{opacity:.65}
 .dnv-inline:focus{outline:none}
-.dnv-inlineLines{position:absolute;top:0;right:22px;display:flex;gap:1px;padding:1px 2px;border:1px solid var(--dsw-alias-border-l1);border-radius:5px;background:var(--dsw-alias-bg-layer-2);opacity:0;pointer-events:none;transition:opacity .12s ease;z-index:2}
+.dnv-inlineLines{position:absolute;top:0;right:48px;display:flex;gap:1px;padding:1px 2px;border:1px solid var(--dsw-alias-border-l1);border-radius:5px;background:var(--dsw-alias-bg-layer-2);opacity:0;pointer-events:none;transition:opacity .12s ease;z-index:2}
 .dnv-inlineWrap:hover .dnv-inlineLines{opacity:1;pointer-events:auto}
 .dnv-lineBtn{appearance:none;border:0;background:transparent;color:var(--dsw-alias-label-tertiary);font:inherit;font-size:10.5px;line-height:1;min-width:14px;height:15px;padding:0 2px;border-radius:3px;cursor:pointer}
 .dnv-lineBtn:hover{color:var(--dsw-alias-label-primary);background:var(--dsw-alias-interactive-bg-hover)}
 .dnv-lineBtn-on{color:var(--dsw-alias-label-primary);background:var(--dsw-alias-interactive-bg-hover)}
+.dnv-inlineListen{position:absolute;top:0;right:26px;appearance:none;border:0;background:transparent;color:var(--dsw-alias-label-tertiary);font:inherit;font-size:11px;line-height:1;min-width:16px;height:16px;padding:0 3px;border-radius:4px;cursor:pointer;opacity:.55;z-index:1}
+.dnv-inlineListen:hover,.dnv-inlineListen:focus-visible{opacity:1;color:var(--dsw-alias-label-primary);background:var(--dsw-alias-interactive-bg-hover)}
+.dnv-inlineListen-on{color:var(--dsw-alias-label-primary);opacity:1}
+.dnv-ttsFloat{position:fixed;right:20px;bottom:104px;z-index:30;width:320px;max-width:calc(100vw - 16px);box-sizing:border-box;background:var(--dsw-alias-bg-layer-2);border:1px solid var(--dsw-alias-border-l1);border-radius:10px;box-shadow:0 6px 22px rgba(0,0,0,.16);color:var(--dsw-alias-label-primary);font-size:12.5px;line-height:1.5;pointer-events:auto;user-select:none;-webkit-app-region:no-drag;app-region:no-drag}
+.dnv-ttsFloatHead{display:flex;align-items:center;justify-content:space-between;gap:8px;padding:4px 6px 0 10px;cursor:grab;touch-action:none}
+.dnv-ttsFloatHead:active{cursor:grabbing}
+.dnv-ttsFloatGrip{flex:none;font-size:13px;line-height:1;color:var(--dsw-alias-label-tertiary);opacity:.7}
+.dnv-ttsFloatHead .dnv-btn{padding:0 6px;line-height:18px;font-size:12px}
+.dnv-ttsFloatText{padding:2px 10px 6px;white-space:pre-wrap;word-break:break-word;user-select:text}
+.dnv-ttsFloatErr{color:var(--dsw-alias-label-error,var(--dsw-alias-label-primary))}
+.dnv-ttsFloatFoot{display:flex;align-items:center;gap:6px;padding:4px 10px 8px}
+.dnv-ttsFloatFoot .dnv-btn{padding:2px 8px}
+.dnv-ttsFloat-min{display:flex;align-items:center;gap:4px;width:auto;padding:4px 6px;border-radius:999px;cursor:grab;touch-action:none}
+.dnv-ttsFloat-min .dnv-btn{padding:2px 8px}
 .dnv-pick{max-width:720px;max-height:190px;margin:0 auto;padding:4px 16px 6px;overflow-y:auto;display:flex;flex-direction:column;gap:1px;outline:none}
 .dnv-pickRow{appearance:none;display:flex;align-items:baseline;gap:10px;width:100%;text-align:left;border:0;background:transparent;color:var(--dsw-alias-label-secondary);font:inherit;font-size:12.5px;line-height:1.6;padding:4px 8px;border-radius:5px;cursor:pointer}
 .dnv-pickRow:hover{background:var(--dsw-alias-interactive-bg-hover);color:var(--dsw-alias-label-primary)}
@@ -1881,6 +2603,30 @@ window.__ModuleLoader__.load({
 .dnv-resultMeta{font-size:11.5px;color:var(--dsw-alias-label-tertiary)}
 .dnv-resultIntro{font-size:11.5px;line-height:1.5;color:var(--dsw-alias-label-secondary);display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden}
 .dnv-status.dnv-err{color:var(--dsw-alias-label-error,var(--dsw-alias-label-primary))}
+.dnv-tabs{display:flex;align-items:center;gap:2px;padding:6px 14px 0;border-bottom:1px solid var(--dsw-alias-border-l1);flex:none}
+.dnv-tab{appearance:none;border:0;border-bottom:2px solid transparent;background:none;color:var(--dsw-alias-label-tertiary);font:inherit;font-size:12.5px;padding:6px 10px 7px;cursor:pointer;margin-bottom:-1px}
+.dnv-tab:hover{color:var(--dsw-alias-label-primary)}
+.dnv-tab-on{color:var(--dsw-alias-label-primary);border-bottom-color:var(--dsw-alias-label-primary);font-weight:600}
+.dnv-view{flex:1 1 auto;min-height:0;display:flex;flex-direction:column}
+.dnv-view>.dnv-root{flex:1 1 auto;height:auto;min-height:0}
+.dnv-filters{display:flex;flex-wrap:wrap;gap:6px;margin-bottom:12px}
+.dnv-filterBtn{font-size:11.5px;padding:2px 9px}
+.dnv-filterOn{background:var(--dsw-alias-interactive-bg-hover);border-color:var(--dsw-alias-border-l2);color:var(--dsw-alias-label-primary)}
+.dnv-exploreHint{font-size:12px;line-height:1.7;color:var(--dsw-alias-label-secondary);margin:0 0 14px}
+.dnv-exploreCats{display:flex;flex-wrap:wrap;gap:8px;margin-bottom:14px}
+.dnv-exploreCat{font-size:12.5px;padding:6px 16px}
+.dnv-exploreSummary{font-size:12.5px;color:var(--dsw-alias-label-secondary);margin-bottom:10px}
+.dnv-exploreResults{display:flex;flex-direction:column;gap:10px}
+.dnv-exploreBook{appearance:none;display:flex;flex-direction:column;gap:2px;width:100%;text-align:left;border:1px solid var(--dsw-alias-border-l1);border-radius:8px;background:transparent;color:var(--dsw-alias-label-primary);font:inherit;padding:6px 10px;cursor:pointer}
+.dnv-exploreBook:hover:not(:disabled){background:var(--dsw-alias-interactive-bg-hover);border-color:var(--dsw-alias-border-l2)}
+.dnv-exploreBook:disabled{opacity:.6;cursor:default}
+.dnv-exploreBookName{font-size:13px;font-weight:500}
+.dnv-exploreBookMeta{font-size:11.5px;color:var(--dsw-alias-label-tertiary)}
+.dnv-batchBar{display:flex;align-items:center;flex-wrap:wrap;gap:8px;margin-bottom:12px;font-size:12.5px;color:var(--dsw-alias-label-secondary)}
+.dnv-batchCount{flex:none}
+.dnv-selectWrap{display:inline-flex;align-items:center;gap:4px;flex:none;cursor:pointer}
+.dnv-selectBox{margin:0;cursor:pointer}
+.dnv-book-selected{border-color:var(--dsw-alias-border-l2);outline:1px solid var(--dsw-alias-border-l2)}
 @media (prefers-reduced-motion: reduce){
   .dnv-root *{transition:none !important;animation:none !important}
 }
@@ -1920,7 +2666,7 @@ window.__ModuleLoader__.load({
 
     /* --------------------------------------------------------------- shelf -- */
 
-    function BookCard({ book, t, onOpen, onDelete, onRename, onReveal, onCategory, busy }) {
+    function BookCard({ book, t, onOpen, onDelete, onRename, onReveal, onCategory, busy, selectable, selected, onSelect }) {
       const [editing, setEditing] = React.useState(false)
       const [draft, setDraft] = React.useState('')
       const progress = book.progress ?? null
@@ -1937,7 +2683,20 @@ window.__ModuleLoader__.load({
 
       return h(
         'article',
-        { className: 'dnv-book' },
+        { className: `dnv-book${selected ? ' dnv-book-selected' : ''}` },
+        selectable
+          ? h(
+              'label',
+              { className: 'dnv-selectWrap', title: t('batchSelectBook') },
+              h('input', {
+                type: 'checkbox',
+                className: 'dnv-selectBox',
+                checked: selected === true,
+                'aria-label': t('batchSelectBook'),
+                onChange: () => onSelect(book),
+              }),
+            )
+          : null,
         editing
           ? h(
               'div',
@@ -1982,9 +2741,11 @@ window.__ModuleLoader__.load({
         h(
           'div',
           { className: 'dnv-meta' },
-          h('span', null, `${formatCount(book.chapters ?? book.chapterCount)} ${t('chapters')}`),
-          h('span', null, `${formatCount(book.chars)} ${t('chars')}`),
-          book.encoding ? h('span', { className: 'dnv-tag' }, book.encoding) : null,
+          book.remote
+            ? h('span', { className: 'dnv-tag dnv-remoteTag' }, t('remoteTag'))
+            : h('span', null, `${formatCount(book.chapters ?? book.chapterCount)} ${t('chapters')}`),
+          book.remote ? null : h('span', null, `${formatCount(book.chars)} ${t('chars')}`),
+          book.encoding && !book.remote ? h('span', { className: 'dnv-tag' }, book.encoding) : null,
           percent > 0 ? h('span', { className: 'dnv-tag' }, `${percent}%`) : null,
           h(
             'select',
@@ -2022,17 +2783,19 @@ window.__ModuleLoader__.load({
           { className: 'dnv-bookFoot' },
           h('button', { type: 'button', className: 'dnv-link', onClick: () => onOpen(book) }, t('open')),
           h('span', { className: 'dnv-grow' }),
-          h(
-            'button',
-            {
-              type: 'button',
-              className: 'dnv-btn dnv-btn-ghost dnv-revealBtn',
-              title: book.filePath ? `${t('revealHint')}: ${book.filePath}` : t('revealHint'),
-              disabled: busy,
-              onClick: () => onReveal(book),
-            },
-            t('reveal'),
-          ),
+          book.remote
+            ? null
+            : h(
+                'button',
+                {
+                  type: 'button',
+                  className: 'dnv-btn dnv-btn-ghost dnv-revealBtn',
+                  title: book.filePath ? `${t('revealHint')}: ${book.filePath}` : t('revealHint'),
+                  disabled: busy,
+                  onClick: () => onReveal(book),
+                },
+                t('reveal'),
+              ),
           h(
             'button',
             { type: 'button', className: 'dnv-btn dnv-btn-ghost', disabled: busy, onClick: () => onDelete(book) },
@@ -2042,8 +2805,12 @@ window.__ModuleLoader__.load({
       )
     }
 
-    function Shelf({ t, state, onUpload, onOpen, onDelete, onRename, onReveal, onRevealDir, onRefresh, onInlineMode, onSources, onCategory, busyBookId }) {
+    function Shelf({ t, state, onUpload, onOpen, onDelete, onRename, onReveal, onRevealDir, onRefresh, onInlineMode, onSources, onCategory, onDeleteMany, busyBookId }) {
       const [dragDepth, setDragDepth] = React.useState(0)
+      const [filter, setFilter] = React.useState('')
+      const [selecting, setSelecting] = React.useState(false)
+      const [selected, setSelected] = React.useState([])
+      const [deleting, setDeleting] = React.useState(false)
       const inputRef = React.useRef(null)
 
       const pick = () => inputRef.current?.click()
@@ -2074,8 +2841,42 @@ window.__ModuleLoader__.load({
       }
 
       const books = state.books ?? []
+      const categories = BOOK_CATEGORIES.filter((name) => books.some((book) => book.category === name))
+      const activeCategory = categories.includes(filter) ? filter : ''
+      const visibleBooks = activeCategory ? books.filter((book) => book.category === activeCategory) : books
       const dropping = dragDepth > 0
       const inlineMode = state.prefs?.inlineMode === true
+      const selectedIds = selected.filter((id) => books.some((book) => book.id === id))
+      const selectedSet = new Set(selectedIds)
+      const allVisibleSelected = visibleBooks.length > 0 && visibleBooks.every((book) => selectedSet.has(book.id))
+      const toggleSelect = (book) =>
+        setSelected((ids) => (ids.includes(book.id) ? ids.filter((id) => id !== book.id) : [...ids, book.id]))
+      const toggleAllVisible = () =>
+        setSelected((ids) =>
+          allVisibleSelected
+            ? ids.filter((id) => !visibleBooks.some((book) => book.id === id))
+            : [...new Set([...ids, ...visibleBooks.map((book) => book.id)])],
+        )
+      const exitSelect = () => {
+        setSelecting(false)
+        setSelected([])
+      }
+      const removeSelected = async () => {
+        if (deleting || typeof onDeleteMany !== 'function') return
+        const targets = books.filter((book) => selectedSet.has(book.id))
+        if (!targets.length) return
+        setDeleting(true)
+        try {
+          const outcome = await onDeleteMany(targets)
+          if (!outcome || outcome.cancelled) return
+          if (outcome.failedIds.length === 0) {
+            setSelecting(false)
+            setSelected([])
+          } else setSelected(outcome.failedIds)
+        } finally {
+          setDeleting(false)
+        }
+      }
 
       return h(
         'div',
@@ -2095,9 +2896,19 @@ window.__ModuleLoader__.load({
               'aria-pressed': inlineMode ? 'true' : 'false',
               onClick: () => onInlineMode(!inlineMode),
             },
-              `${inlineMode ? '◉' : '○'} ${t('inlineMode')}`,
-            ),
-            h('button', { type: 'button', className: 'dnv-btn dnv-btn-ghost dnv-sourcesBtn', onClick: onSources }, `⛁ ${t('sources')}`),
+            `${inlineMode ? '◉' : '○'} ${t('inlineMode')}`,
+          ),
+          h('button', { type: 'button', className: 'dnv-btn dnv-btn-ghost dnv-sourcesBtn', onClick: onSources }, `⛁ ${t('sources')}`),
+          h(
+            'button',
+            {
+              type: 'button',
+              className: 'dnv-btn dnv-btn-ghost dnv-batchToggle',
+              'aria-pressed': selecting ? 'true' : 'false',
+              onClick: selecting ? exitSelect : () => setSelecting(true),
+            },
+            selecting ? t('batchDone') : t('batchDelete'),
+          ),
           state.busy === 'upload' || state.busy === 'parse'
             ? h(
                 'span',
@@ -2146,6 +2957,55 @@ window.__ModuleLoader__.load({
               )
             : null,
           dropping ? h('div', { className: 'dnv-status dnv-ok' }, t('dropHere')) : null,
+          categories.length
+            ? h(
+                'div',
+                { className: 'dnv-filters' },
+                h(
+                  'button',
+                  {
+                    type: 'button',
+                    className: `dnv-btn dnv-filterBtn${activeCategory === '' ? ' dnv-filterOn' : ''}`,
+                    onClick: () => setFilter(''),
+                  },
+                  t('filterAll'),
+                ),
+                categories.map((name) =>
+                  h(
+                    'button',
+                    {
+                      key: name,
+                      type: 'button',
+                      className: `dnv-btn dnv-filterBtn${activeCategory === name ? ' dnv-filterOn' : ''}`,
+                      onClick: () => setFilter(name),
+                    },
+                    name,
+                  ),
+                ),
+              )
+            : null,
+          selecting
+            ? h(
+                'div',
+                { className: 'dnv-batchBar' },
+                h('span', { className: 'dnv-batchCount' }, fill(t('batchSelected'), { n: selectedIds.length })),
+                h(
+                  'button',
+                  { type: 'button', className: 'dnv-btn dnv-batchAll', onClick: toggleAllVisible },
+                  allVisibleSelected ? t('batchSelectNone') : t('batchSelectAll'),
+                ),
+                h(
+                  'button',
+                  {
+                    type: 'button',
+                    className: 'dnv-btn dnv-batchDeleteBtn',
+                    disabled: selectedIds.length === 0 || deleting,
+                    onClick: removeSelected,
+                  },
+                  deleting ? t('batchDeleting') : t('batchDeleteGo'),
+                ),
+              )
+            : null,
           state.loading && !books.length
             ? h('div', { className: 'dnv-status' }, t('loading'))
             : !books.length
@@ -2159,7 +3019,7 @@ window.__ModuleLoader__.load({
               : h(
                   'div',
                   { className: 'dnv-grid' },
-                  books.map((book) =>
+                  visibleBooks.map((book) =>
                     h(BookCard, {
                       key: book.id,
                       book,
@@ -2170,6 +3030,9 @@ window.__ModuleLoader__.load({
                       onRename,
                       onReveal,
                       onCategory,
+                      selectable: selecting,
+                      selected: selectedSet.has(book.id),
+                      onSelect: toggleSelect,
                     }),
                   ),
                 ),
@@ -2215,14 +3078,6 @@ window.__ModuleLoader__.load({
       const [editToc, setEditToc] = React.useState(false)
       /** `{index, title}` while one chapter title is being typed. */
       const [editing, setEditing] = React.useState(null)
-      /* Read-aloud (Edge TTS). `ttsRun` is a generation token: bumping it
-         cancels the chunks still being fetched/played for the old chapter. */
-      const [ttsVoices, setTtsVoices] = React.useState([])
-      const [ttsState, setTtsState] = React.useState('idle')
-      const [ttsChosen, setTtsChosen] = React.useState(null)
-      const [ttsError, setTtsError] = React.useState('')
-      const ttsRun = React.useRef(0)
-      const audioRef = React.useRef(null)
       const marks = Array.isArray(book?.bookmarks) ? book.bookmarks : []
       const bodyRef = React.useRef(null)
       const rootRef = React.useRef(null)
@@ -2340,109 +3195,17 @@ window.__ModuleLoader__.load({
 
       /* -------------------------------------------------------------- listen -- */
 
-      React.useEffect(() => {
-        let cancelled = false
-        fetchJson('tts/voices')
-          .then((result) => {
-            if (!cancelled && result.ok && result.body?.ok && Array.isArray(result.body.voices)) {
-              setTtsVoices(result.body.voices)
-            }
-          })
-          .catch(() => {})
-        return () => {
-          cancelled = true
-        }
-      }, [])
-
-      const stopTts = React.useCallback(() => {
-        ttsRun.current += 1
-        const audio = audioRef.current
-        if (audio) {
-          try {
-            audio.pause()
-          } catch {
-            /* the element may already be gone */
-          }
-          audioRef.current = null
-        }
-        setTtsState('idle')
-      }, [])
-
-      // New chapter → old audio is stale. Also runs on unmount.
-      React.useEffect(() => () => stopTts(), [index, stopTts])
-
-      const startTts = async () => {
-        if (ttsState !== 'idle') {
-          stopTts()
-          return
-        }
-        const pieces = splitSpeech(chapterText)
-        if (!pieces.length) return
-        const run = ++ttsRun.current
-        setTtsError('')
-        setTtsState('loading')
-        const chosen = pickVoiceFor({
-          category: book?.category ?? '',
-          explicit: prefs?.ttsVoice && prefs.ttsVoice !== 'auto' ? prefs.ttsVoice : '',
-          voices: ttsVoices,
-          text: chapterText.slice(0, 4000),
-        })
-        setTtsChosen(chosen)
-        try {
-          for (const piece of pieces) {
-            if (run !== ttsRun.current) return
-            const response = await fetch(apiPath('tts'), {
-              method: 'POST',
-              headers: { 'content-type': 'application/json' },
-              body: JSON.stringify({
-                text: piece,
-                voice: chosen?.voice ?? 'zh-CN-XiaoxiaoNeural',
-                rate: '+0%',
-                pitch: '+0Hz',
-              }),
-            })
-            if (!response.ok) {
-              let message = t('ttsFailed')
-              try {
-                const body = await response.json()
-                if (body?.message) message = body.message
-              } catch {
-                /* non-JSON failure body */
-              }
-              throw new Error(message)
-            }
-            const blob = await response.blob()
-            if (run !== ttsRun.current) return
-            const url = URL.createObjectURL(blob)
-            await new Promise((resolve, reject) => {
-              const audio = new Audio(url)
-              audioRef.current = audio
-              audio.onended = () => {
-                URL.revokeObjectURL(url)
-                resolve()
-              }
-              audio.onerror = () => {
-                URL.revokeObjectURL(url)
-                reject(new Error(t('ttsFailed')))
-              }
-              const played = audio.play()
-              if (played && typeof played.then === 'function') {
-                played.then(() => {
-                  if (run === ttsRun.current) setTtsState('playing')
-                }).catch(reject)
-              } else if (run === ttsRun.current) {
-                setTtsState('playing')
-              }
-            })
-          }
-          if (run === ttsRun.current) setTtsState('idle')
-        } catch (failure) {
-          if (run === ttsRun.current) {
-            setTtsState('idle')
-            setTtsError(failure instanceof Error ? failure.message : String(failure))
-          }
-        }
-      }
+      // Same read-aloud controls in both places; the hook is called after
+      // chapterText so it always sees the chapter currently on screen.
+      const tts = useReadAloud({
+        text: chapterText,
+        book,
+        prefs,
+        t,
+        sourceKey: book?.id ? `${book.id}#${index}` : '',
+        chapterTitle: current.title ?? '',
+      })
+      const { voices: ttsVoices, state: ttsState, chosen: ttsChosen, error: ttsError } = tts
 
       /* ---------------------------------------------------- marks and edits -- */
 
@@ -2788,7 +3551,7 @@ window.__ModuleLoader__.load({
               className: 'dnv-btn dnv-ttsBtn',
               disabled: loading || !!error || !chapterText,
               title: t('ttsHint'),
-              onClick: startTts,
+              onClick: tts.toggle,
             },
             ttsState === 'idle' ? `♪ ${t('tts')}` : `■ ${t('ttsStop')}`,
           ),
@@ -3168,6 +3931,161 @@ window.__ModuleLoader__.load({
       )
     }
 
+    /**
+     * 书源发现: browse the category pages of every enabled source and list the
+     * books here. Nothing is written to the library until one is opened: the
+     * host then imports just that book. The list itself stays out of storage.
+     */
+    function ExplorePanel({ t, onOpen }) {
+      const [state, setState] = React.useState({ loading: true, categories: [], error: null })
+      const [busy, setBusy] = React.useState('')
+      const [result, setResult] = React.useState(null)
+      const [opening, setOpening] = React.useState('')
+      const [openError, setOpenError] = React.useState('')
+
+      const load = React.useCallback(async () => {
+        setState((old) => ({ ...old, loading: true, error: null }))
+        try {
+          const response = await fetchJson('sources/explore/categories')
+          if (!response.ok || !response.body?.ok) throw new Error(errorText(response))
+          setState({ loading: false, categories: response.body.categories ?? [], error: null })
+        } catch (error) {
+          setState({ loading: false, categories: [], error: error instanceof Error ? error.message : String(error) })
+        }
+      }, [])
+
+      React.useEffect(() => {
+        load()
+      }, [load])
+
+      const browse = async (category) => {
+        if (busy) return
+        setBusy(category)
+        setOpenError('')
+        try {
+          const response = await fetchJson('sources/explore', {
+            method: 'POST',
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({ category }),
+          })
+          if (!response.ok || !response.body?.ok) throw new Error(errorText(response))
+          setResult({
+            category,
+            groups: Array.isArray(response.body.groups) ? response.body.groups : [],
+            errors: Array.isArray(response.body.errors) ? response.body.errors : [],
+          })
+        } catch (error) {
+          setState((old) => ({
+            ...old,
+            error: `${t('exploreFailed')}: ${error instanceof Error ? error.message : String(error)}`,
+          }))
+        } finally {
+          setBusy('')
+        }
+      }
+
+      const openFound = async (item) => {
+        if (opening || typeof onOpen !== 'function') return
+        setOpening(item.bookUrl)
+        setOpenError('')
+        try {
+          await onOpen(item)
+        } catch (error) {
+          setOpenError(`${t('exploreOpenFailed')}: ${error instanceof Error ? error.message : String(error)}`)
+        } finally {
+          setOpening('')
+        }
+      }
+
+      const categories = state.categories ?? []
+      const total = result ? result.groups.reduce((sum, group) => sum + (group.results ?? []).length, 0) : 0
+      return h(
+        'div',
+        { className: 'dnv-root' },
+        h(
+          'header',
+          { className: 'dnv-head' },
+          h('span', { className: 'dnv-title' }, t('tabExplore')),
+          h('span', { className: 'dnv-grow' }),
+        ),
+        h(
+          'div',
+          { className: 'dnv-body' },
+          h('p', { className: 'dnv-exploreHint' }, t('exploreHint')),
+          state.error ? h('div', { className: 'dnv-status dnv-err' }, state.error) : null,
+          state.loading && !categories.length
+            ? h('div', { className: 'dnv-status' }, t('exploreLoading'))
+            : !categories.length
+              ? h('div', { className: 'dnv-status' }, t('exploreEmpty'))
+              : h(
+                  'div',
+                  { className: 'dnv-exploreCats' },
+                  categories.map((entry) =>
+                    h(
+                      'button',
+                      {
+                        key: entry.category,
+                        type: 'button',
+                        className: 'dnv-btn dnv-exploreCat',
+                        disabled: Boolean(busy),
+                        title: `${(entry.sources ?? []).length} ${t('sources')}`,
+                        onClick: () => browse(entry.category),
+                      },
+                      entry.category,
+                    ),
+                  ),
+                ),
+          busy ? h('div', { className: 'dnv-status' }, fill(t('exploreBusy'), { category: busy })) : null,
+          openError ? h('div', { className: 'dnv-status dnv-err' }, openError) : null,
+          result
+            ? h(
+                'div',
+                { className: 'dnv-exploreResults' },
+                h(
+                  'div',
+                  { className: 'dnv-exploreSummary' },
+                  total > 0
+                    ? fill(t('exploreFound'), { category: result.category, total })
+                    : fill(t('exploreNothing'), { category: result.category }),
+                ),
+                result.errors.length > 0
+                  ? h('div', { className: 'dnv-status dnv-err' }, fill(t('exploreErrors'), { n: result.errors.length }))
+                  : null,
+                result.groups
+                  .filter((group) => (group.results ?? []).length > 0)
+                  .map((group) =>
+                    h(
+                      'div',
+                      { className: 'dnv-resultGroup', key: group.sourceId },
+                      h('div', { className: 'dnv-resultGroupHead' }, `${group.sourceName} · ${(group.results ?? []).length}`),
+                      (group.results ?? []).map((item) =>
+                        h(
+                          'button',
+                          {
+                            key: item.bookUrl,
+                            type: 'button',
+                            className: 'dnv-exploreBook',
+                            disabled: Boolean(opening),
+                            onClick: () => openFound(item),
+                          },
+                          h('span', { className: 'dnv-exploreBookName' }, item.name),
+                          h(
+                            'span',
+                            { className: 'dnv-exploreBookMeta' },
+                            opening === item.bookUrl
+                              ? t('exploreOpening')
+                              : [item.author, item.kind || item.category].filter(Boolean).join(' · '),
+                          ),
+                        ),
+                      ),
+                    ),
+                  ),
+              )
+            : null,
+        ),
+      )
+    }
+
     function NovelsPanel(props) {
       const t = props.t ?? ((key) => key)
       const [library, setLibrary] = React.useState({
@@ -3206,6 +4124,22 @@ window.__ModuleLoader__.load({
         loadLibrary()
       }, [loadLibrary])
 
+      /** Leaves the reader (if any) for the shelf list, then refreshes it. */
+      const backToShelf = React.useCallback(() => {
+        setView((state) => (state.name === 'shelf' ? state : { name: 'shelf' }))
+        setReader({ loading: false, text: null, chapters: [], error: null })
+        loadLibrary()
+      }, [loadLibrary])
+
+      // The read-aloud card's shelf button can be clicked while this panel is
+      // showing the reader, so it asks the mounted panel to go back first.
+      React.useEffect(() => {
+        shelfRequests.add(backToShelf)
+        return () => {
+          shelfRequests.delete(backToShelf)
+        }
+      }, [backToShelf])
+
       const openBook = React.useCallback(async (book) => {
         // The shelf's stealth switch decides where a book opens: the inline strip
         // takes the centre column back to the conversation, the reader keeps it.
@@ -3223,8 +4157,18 @@ window.__ModuleLoader__.load({
           if (saves.length > 0) await Promise.allSettled(saves)
           const meta = await fetchJson(`books/${book.id}`)
           if (!meta.ok || !meta.body?.ok) throw new Error(errorText(meta))
-          const chapters = meta.body.chapters ?? []
-          const fresh = meta.body.book ?? book
+          let chapters = meta.body.chapters ?? []
+          let fresh = meta.body.book ?? book
+          if (fresh.remote === true) {
+            const fetched = await fetchJson(`books/${book.id}/fetch`, { method: 'POST' })
+            if (!fetched.ok || !fetched.body?.ok) throw new Error(errorText(fetched))
+            chapters = fetched.body.chapters ?? chapters
+            fresh = fetched.body.book ?? fresh
+            setLibrary((state) => ({
+              ...state,
+              books: state.books.map((item) => (item.id === fresh.id ? { ...item, ...fresh } : item)),
+            }))
+          }
           const text = await fetchText(`books/${book.id}/text`)
           setView((state) =>
             state.name === 'reader' && state.book?.id === book.id ? { ...state, book: fresh } : state,
@@ -3355,6 +4299,51 @@ window.__ModuleLoader__.load({
           } finally {
             setBusyBookId(null)
           }
+        },
+        [loadLibrary, t],
+      )
+
+      /** A book picked in 书源发现 only reaches the library once it is opened. */
+      const openSourceBook = React.useCallback(
+        async (item) => {
+          const result = await fetchJson('sources/import-book', {
+            method: 'POST',
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({ sourceId: item.sourceId, bookUrl: item.bookUrl, category: item.category }),
+          })
+          if (!result.ok || !result.body?.ok) throw new Error(errorText(result))
+          const imported = result.body.book
+          if (!imported?.id) throw new Error(errorText(result))
+          await loadLibrary()
+          await openBook(imported)
+        },
+        [loadLibrary, openBook],
+      )
+
+      const deleteBooks = React.useCallback(
+        async (books) => {
+          const list = Array.isArray(books) ? books.filter(Boolean) : []
+          if (!list.length) return { removed: 0, failedIds: [], cancelled: false }
+          if (typeof window !== 'undefined' && typeof window.confirm === 'function') {
+            const ok = window.confirm(fill(t('batchDeleteConfirm'), { n: list.length }))
+            if (!ok) return { removed: 0, failedIds: [], cancelled: true }
+          }
+          const failedIds = []
+          let removed = 0
+          for (const book of list) {
+            try {
+              const result = await fetchJson(`books/${book.id}`, { method: 'DELETE' })
+              if (!result.ok || !result.body?.ok) throw new Error(errorText(result))
+              removed += 1
+            } catch {
+              failedIds.push(book.id)
+            }
+          }
+          await loadLibrary(removed > 0 ? fill(t('batchDeleted'), { n: removed }) : undefined)
+          if (failedIds.length) {
+            setLibrary((state) => ({ ...state, error: fill(t('batchDeleteFailed'), { n: failedIds.length }) }))
+          }
+          return { removed, failedIds, cancelled: false }
         },
         [loadLibrary, t],
       )
@@ -3539,40 +4528,72 @@ window.__ModuleLoader__.load({
           onAddBookmark: (mark) => addBookmark(view.book.id, mark),
           onDeleteBookmark: (id) => removeBookmark(view.book.id, id),
           onChaptersChange: (next) => saveChapters(view.book.id, next),
-          onBack: () => {
-            setView({ name: 'shelf' })
-            setReader({ loading: false, text: null, chapters: [], error: null })
-            loadLibrary()
-          },
+          onBack: backToShelf,
           onRetry: () => openBook(view.book),
         })
       }
 
-      if (view.name === 'sources') {
-        return h(SourcesPanel, {
+      let content
+      if (view.name === 'explore') {
+        content = h(ExplorePanel, {
           t,
-          onBack: () => {
-            setView({ name: 'shelf' })
-            loadLibrary()
-          },
+          onOpen: openSourceBook,
+        })
+      } else if (view.name === 'sources') {
+        content = h(SourcesPanel, {
+          t,
+          onBack: backToShelf,
+        })
+      } else {
+        content = h(Shelf, {
+          t,
+          state: { ...library, ...(library.notice ? { notice: library.notice } : {}) },
+          onUpload: uploadFile,
+          onOpen: openBook,
+          onDelete: deleteBook,
+          onRename: renameBook,
+          onReveal: revealBook,
+          onRevealDir: revealStorage,
+          onRefresh: () => loadLibrary(),
+          onInlineMode: (next) => changePrefs({ inlineMode: next }),
+          onSources: () => setView({ name: 'sources' }),
+          onCategory: setCategory,
+          onDeleteMany: deleteBooks,
+          busyBookId,
         })
       }
 
-      return h(Shelf, {
-        t,
-        state: { ...library, ...(library.notice ? { notice: library.notice } : {}) },
-        onUpload: uploadFile,
-        onOpen: openBook,
-        onDelete: deleteBook,
-        onRename: renameBook,
-        onReveal: revealBook,
-        onRevealDir: revealStorage,
-        onRefresh: () => loadLibrary(),
-        onInlineMode: (next) => changePrefs({ inlineMode: next }),
-        onSources: () => setView({ name: 'sources' }),
-        onCategory: setCategory,
-        busyBookId,
-      })
+      return h(
+        'div',
+        { className: 'dnv-root' },
+        h(
+          'nav',
+          { className: 'dnv-tabs', role: 'tablist' },
+          [
+            ['shelf', 'tabShelf'],
+            ['explore', 'tabExplore'],
+            ['sources', 'tabSources'],
+          ].map(([name, key]) =>
+            h(
+              'button',
+              {
+                key: name,
+                type: 'button',
+                role: 'tab',
+                className: `dnv-tab${view.name === name ? ' dnv-tab-on' : ''}`,
+                'aria-selected': view.name === name ? 'true' : 'false',
+                onClick: () => {
+                  if (view.name === name) return
+                  setView({ name })
+                  if (name === 'shelf') loadLibrary()
+                },
+              },
+              t(key),
+            ),
+          ),
+        ),
+        h('div', { className: 'dnv-view' }, content),
+      )
     }
 
     return {
@@ -3611,6 +4632,9 @@ window.__ModuleLoader__.load({
         inlineParagraphStyle,
         pickVoiceFor,
         splitSpeech,
+        clampFloatPosition,
+        floatTopInset,
+        readAloudEngine,
         BOOK_CATEGORIES,
         css: CSS,
       },
@@ -3721,6 +4745,16 @@ window.__ModuleLoader__.load({
           ctx.slots.register(
             { name: 'conversation.input.dock', id: INLINE_SLOT_ID, order: 30, locale: NS },
             (slotProps) => h(InlineDock, { t: makeT(slotProps?.t) }),
+          ),
+        )
+
+        // The floating read-aloud card lives in the shell overlay so it keeps
+        // showing the current sentence after the reader or conversation view
+        // has been unmounted.
+        ctx.slots.inject('shell.overlay', () =>
+          ctx.slots.register(
+            { name: 'shell.overlay', id: 'dsh-novels-tts-float', order: 90, locale: NS },
+            (slotProps) => h(TtsFloat, { t: makeT(slotProps?.t) }),
           ),
         )
 

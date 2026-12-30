@@ -9,7 +9,7 @@ reading font.
 
 <img width="900" alt="Novel shelf inside DeepSeek Harness" src="docs/shelf.jpg">
 
-Status: **0.5.0** — upload (`.txt` and `.epub`), shelf, reader, progress restore, rename, delete,
+Status: **0.6.0** — upload (`.txt` and `.epub`), shelf, reader, progress restore, rename, delete,
 reader prefs (font size, line height, page width, inline line count), upload
 progress, long-book
 table-of-contents grouping, empty/error/loading states, **show or open the folder
@@ -362,6 +362,69 @@ These cannot be automated from here (the sandbox cannot start a browser):
 
 Every release is summarised here; the README is part of the change, not an
 afterthought.
+
+**0.6.0**
+
+- **Read-aloud handles transient Edge connection failures and stalled turns.** The host
+  queues synthesis and reuses the connection between pieces. Each synthesis makes up to
+  four attempts (20 s per attempt, 60 s total, only 8 s on a reused connection); a
+  timed-out or stalled socket is dropped and the next attempt opens a fresh one, with the
+  backoff starting at 1.2 s. The player requests the first piece first and prefetches only
+  the next one during playback.
+- **The inline strip lines up with the transcript column.** The strip is a child
+  of the composer stack, which spans the whole centre column, so its old
+  `width:100%` started at the far left edge. Its wrapper now copies the
+  transcript geometry: max width `--dsh-chat-content-width`, centred, with the
+  same `--dsh-composer-side-clearance + 16px` side padding. The hover controls
+  moved into an inner `.dnv-inlineCore`, so they stay anchored to the prose.
+- **Read-aloud works in inline (stealth) mode.** The reader's Edge TTS state and
+  playback moved into one `useReadAloud` hook shared by the reader and the
+  strip. The strip's always-visible ♪ button (■ while reading; errors show in
+  its tooltip) sits beside the hover-only line-count group; the voice follows
+  the book's category and `prefs.ttsVoice` as in the reader. Changing chapter in
+  the same view stops playback. Inline playback reads the whole chapter, not
+  just the lines painted in the window.
+- **Read-aloud keeps playing across views and has a draggable card.** The TTS
+  engine now lives in the plugin module rather than in a view component, so
+  unmounting the reader or the inline strip does not stop playback. The chapter
+  is split into single sentences (an overlong sentence is cut into ≤160-character
+  pieces at commas or clauses) and the next pieces are prefetched while the
+  current one plays, so speech starts as soon as the first piece is synthesized.
+  A small floating card (`shell.overlay`, id `dsh-novels-tts-float`) shows only
+  the sentence being spoken — no book title, chapter name, counter or status
+  text — and can be dragged anywhere inside the viewport, remembering its
+  position in `localStorage`. Its buttons are back-to-shelf, pause/resume, exit
+  and minimize: back-to-shelf opens the full shelf (leaving an open reader to the
+  shelf list first) without interrupting speech, exit stops reading and hides
+  the card, and minimize turns it into a draggable pill showing only the buttons
+  (expand, back-to-shelf, pause/resume, exit) until expanded again or speech
+  ends. It only appears while a reading session is active and updates with the
+  engine state. The card and its buttons declare `app-region: no-drag`, so the
+  host title bar's drag region no longer swallows clicks; its position is kept
+  below the caption strip (Windows: title-bar height + 20 px, macOS: 68 px,
+  fullscreen: 20 px), so dragging and buttons always work.
+- **More Legado book-source rules are supported.** Selector steps accept
+  attribute filters (`[property="og:novel:author"]@content`) and index
+  exclusions (`!0:-1`); `textNodes` and single-part tails (`href`, `text`, …)
+  work on parsed nodes, `@content` reads a node's `content` attribute (falling
+  back to inner HTML), and `##regex##replacement` post-processing now applies
+  to the extracted value instead of the raw page source. Sources such as
+  夜天连看, 快眼看书 and 平凡文学 validate with clean author/kind fields.
+- **Book-source discovery: browse categories in place, import only what you open.**
+  The shelf panel now has three tabs (书架 / 书源发现 / 书源) and a category
+  filter strip (全部 + existing categories). The discover tab lists the categories
+  that enabled sources can browse: 夜天连看, 快眼看书, 玄幻阁, 溜达小说, 悠久小说
+  and 平凡文学 ship built-in category entries, and imported sources that declare
+  `exploreUrl` / `ruleExplore` are included too. Clicking a category fetches
+  that category from every source concurrently and lists the books in place
+  (grouped by source, with title, author and category) without touching the
+  shelf. Only opening one of those books downloads its table of contents and
+  text (up to 500 chapters) and adds it to the shelf under the category it was
+  found in. The shelf also supports batch deleting: select multiple books (or
+  select all in the current filter) after 批量删除, confirm, and each selected
+  book with its chapter records is removed. New routes:
+  `GET /sources/explore/categories`, `POST /sources/explore`,
+  `POST /sources/import-book`.
 
 **0.5.0**
 
